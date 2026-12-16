@@ -772,7 +772,7 @@ impl Render for PlayerView {
                 this.poke(cx);
             }));
 
-        let status_overlay: Option<AnyElement> = if let Some(e) = error {
+        let status_overlay: Option<AnyElement> = if let Some(ref e) = error {
             let retry_player = self.player.clone();
             Some(
                 div()
