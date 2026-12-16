@@ -543,6 +543,33 @@ pub fn hls_media_name(l: &str) -> Option<String> {
     Some(rest.split('"').next()?.to_string())
 }
 
+/// Checks whether an audio format matches the requested ISO language code
+/// across HLS `LANGUAGE` attributes, Innertube `audioTrack.id` codes,
+/// `yt-dlp` codes, and localized display names (e.g. "Русский").
+pub(crate) fn audio_matches_lang(a: &StreamFormat, lang: &str) -> bool {
+    let target = lang.trim().to_lowercase();
+    if target.is_empty() {
+        return false;
+    }
+    let code = a.quality_label.trim().to_lowercase();
+    if !code.is_empty() && (code == target || code.starts_with(&format!("{target}-"))) {
+        return true;
+    }
+    if let Some(name) = &a.audio_language {
+        let lower = name.trim().to_lowercase();
+        if lower == target
+            || lower.starts_with(&format!("{target}-"))
+            || lower.starts_with(&format!("{target} "))
+        {
+            return true;
+        }
+        if target == "ru" && (lower.contains("русск") || lower.contains("russian")) {
+            return true;
+        }
+    }
+    false
+}
+
 /// Which HLS audio rendition to play: the user's pick, else the original
 /// (when forced) or the interface-language dub, else the original.
 pub fn hls_audio_choice(info: &StreamInfo, picked: Option<&str>) -> Option<String> {
@@ -555,11 +582,8 @@ pub fn hls_audio_choice(info: &StreamInfo, picked: Option<&str>) -> Option<Strin
     let st = crate::store::settings_snapshot();
     let original = info.audio.iter().find(|a| a.audio_default).and_then(|a| a.audio_language.clone());
     if !st.original_audio {
-        let lang = st.language.to_lowercase();
-        if let Some(a) = info.audio.iter().find(|a| {
-            let code = a.quality_label.to_lowercase();
-            !lang.is_empty() && (code == lang || code.starts_with(&format!("{lang}-")))
-        }) {
+        let matching: Vec<&StreamFormat> = info.audio.iter().filter(|a| audio_matches_lang(a, &st.language)).collect();
+        if let Some(a) = matching.iter().copied().find(|a| !a.audio_default).or_else(|| matching.first().copied()) {
             return a.audio_language.clone();
         }
     }
@@ -819,6 +843,15 @@ fn parse_format(f: &Value) -> Option<StreamFormat> {
         None => (mime_full.to_string(), String::new()),
     };
     let is_audio = mime.starts_with("audio");
+    let audio_lang_code = if is_audio {
+        f.pointer("/audioTrack/id")
+            .and_then(Value::as_str)
+            .and_then(|id| id.split('.').next())
+            .and_then(clean_lang)
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
     Some(StreamFormat {
         itag: f.get("itag").and_then(Value::as_u64).unwrap_or(0) as u32,
         url,
@@ -827,7 +860,11 @@ fn parse_format(f: &Value) -> Option<StreamFormat> {
         width: f.get("width").and_then(Value::as_u64).unwrap_or(0) as u32,
         height: f.get("height").and_then(Value::as_u64).unwrap_or(0) as u32,
         fps: f.get("fps").and_then(Value::as_u64).unwrap_or(0) as u32,
-        quality_label: f.get("qualityLabel").and_then(Value::as_str).unwrap_or("").to_string(),
+        quality_label: if is_audio {
+            audio_lang_code
+        } else {
+            f.get("qualityLabel").and_then(Value::as_str).unwrap_or("").to_string()
+        },
         audio_language: f
             .pointer("/audioTrack/displayName")
             .and_then(Value::as_str)
@@ -1484,11 +1521,13 @@ pub fn pick_formats<'a>(
             if !l.is_empty() {
                 cands = l;
             }
-        } else if !st.original_audio
-            && cands.iter().any(|a| a.audio_language.as_deref().map(|l| l.starts_with(&st.language)).unwrap_or(false))
-        {
+        } else if !st.original_audio && cands.iter().any(|a| audio_matches_lang(a, &st.language)) {
             // dubbed track in the interface language when the original isn't forced
-            cands.retain(|a| a.audio_language.as_deref().map(|l| l.starts_with(&st.language)).unwrap_or(false));
+            cands.retain(|a| audio_matches_lang(a, &st.language));
+            let dubbed: Vec<&StreamFormat> = cands.iter().copied().filter(|a| !a.audio_default).collect();
+            if !dubbed.is_empty() {
+                cands = dubbed;
+            }
         } else {
             let d: Vec<&StreamFormat> = cands.iter().copied().filter(|a| a.audio_default).collect();
             if !d.is_empty() {
@@ -1852,5 +1891,44 @@ mod playability_tests {
     fn ok_playability_has_no_error() {
         let ok = json!({ "playabilityStatus": { "status": "OK" } });
         assert!(playability_error(&ok, Some("visionOS")).is_none());
+    }
+}
+
+#[cfg(test)]
+mod russian_dub_tests {
+    use super::{StreamFormat, audio_matches_lang, parse_format};
+    use serde_json::json;
+
+    #[test]
+    fn matches_innertube_localized_russian_dub_by_track_id_and_label() {
+        let f = json!({
+            "itag": 251,
+            "url": "https://example.com/audio",
+            "mimeType": "audio/webm; codecs=\"opus\"",
+            "bitrate": 128000,
+            "audioTrack": {
+                "id": "ru.3",
+                "displayName": "Русский",
+                "audioIsDefault": false
+            }
+        });
+        let sf = parse_format(&f).unwrap();
+        assert_eq!(sf.quality_label, "ru");
+        assert!(audio_matches_lang(&sf, "ru"));
+        assert!(!audio_matches_lang(&sf, "en"));
+
+        let label_only = StreamFormat {
+            is_audio: true,
+            audio_language: Some("Русский (дубляж)".into()),
+            ..Default::default()
+        };
+        assert!(audio_matches_lang(&label_only, "ru"));
+
+        let ytdlp_ru = StreamFormat {
+            is_audio: true,
+            audio_language: Some("ru".into()),
+            ..Default::default()
+        };
+        assert!(audio_matches_lang(&ytdlp_ru, "ru"));
     }
 }

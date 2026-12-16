@@ -488,6 +488,7 @@ pub struct Mpv {
     h: Arc<Handle>,
     render: Arc<RenderShared>,
     threads: Mutex<Vec<std::thread::JoinHandle<()>>>,
+    native_wid: bool,
 }
 
 unsafe extern "C" fn on_render_update(ctx: *mut c_void) {
@@ -502,8 +503,25 @@ unsafe extern "C" fn on_render_update(ctx: *mut c_void) {
 struct Block([u8; 64]);
 
 impl Mpv {
-    /// Creates a player. `events` receives property changes and frame notifications.
+    /// Creates a player with software render context (`sw`). `events` receives property changes and frame notifications.
     pub fn new(options: &[(&str, &str)], events: impl Fn(MpvEvent) + Send + Sync + 'static) -> Result<Arc<Self>> {
+        Self::new_inner(options, false, events)
+    }
+
+    /// Creates a player rendering directly into a native `wid` host window without `sw` render context.
+    pub fn new_wid(options: &[(&str, &str)], events: impl Fn(MpvEvent) + Send + Sync + 'static) -> Result<Arc<Self>> {
+        Self::new_inner(options, true, events)
+    }
+
+    pub fn is_native_wid(&self) -> bool {
+        self.native_wid
+    }
+
+    fn new_inner(
+        options: &[(&str, &str)],
+        native_wid: bool,
+        events: impl Fn(MpvEvent) + Send + Sync + 'static,
+    ) -> Result<Arc<Self>> {
         let (_, f) = lib()?;
         let events = Arc::new(events);
         unsafe {
@@ -533,22 +551,29 @@ impl Mpv {
                 stop: AtomicBool::new(false),
                 force: AtomicBool::new(false),
             });
-            // render context
-            let api = CString::new("sw")?;
-            let mut params = [
-                mpv_render_param { kind: RP_API_TYPE, data: api.as_ptr() as *mut c_void },
-                mpv_render_param { kind: 0, data: std::ptr::null_mut() },
-            ];
             let mut rctx: *mut mpv_render_context = std::ptr::null_mut();
-            let rc = (f.rc_create)(&mut rctx, h, params.as_mut_ptr());
-            if rc < 0 {
-                (f.terminate_destroy)(h);
-                return Err(anyhow!("render context: {}", err_str(rc)));
+            if !native_wid {
+                // render context
+                let api = CString::new("sw")?;
+                let mut params = [
+                    mpv_render_param { kind: RP_API_TYPE, data: api.as_ptr() as *mut c_void },
+                    mpv_render_param { kind: 0, data: std::ptr::null_mut() },
+                ];
+                let rc = (f.rc_create)(&mut rctx, h, params.as_mut_ptr());
+                if rc < 0 {
+                    (f.terminate_destroy)(h);
+                    return Err(anyhow!("render context: {}", err_str(rc)));
+                }
+                (f.rc_set_update_callback)(rctx, Some(on_render_update), Arc::as_ptr(&render) as *mut c_void);
             }
-            (f.rc_set_update_callback)(rctx, Some(on_render_update), Arc::as_ptr(&render) as *mut c_void);
 
             let handle = Arc::new(Handle(h));
-            let mpv = Arc::new(Mpv { h: handle.clone(), render: render.clone(), threads: Mutex::new(Vec::new()) });
+            let mpv = Arc::new(Mpv {
+                h: handle.clone(),
+                render: render.clone(),
+                threads: Mutex::new(Vec::new()),
+                native_wid,
+            });
 
             // event thread
             let ev_handle = handle.clone();
@@ -612,11 +637,13 @@ impl Mpv {
                 set_playback_awake(false);
             })?;
 
-            // render thread
-            let r = render.clone();
-            let frame_cb = events.clone();
-            let rc_ptr = RenderCtx(rctx);
-            let t2 = std::thread::Builder::new().name("mpv-render".into()).spawn(move || {
+            mpv.threads.lock().push(t1);
+            if !native_wid {
+                // render thread
+                let r = render.clone();
+                let frame_cb = events.clone();
+                let rc_ptr = RenderCtx(rctx);
+                let t2 = std::thread::Builder::new().name("mpv-render".into()).spawn(move || {
                 let rc_ptr = rc_ptr;
                 let (_, f) = lib().unwrap();
                 let mut buf: Vec<Block> = Vec::new();
@@ -704,14 +731,18 @@ impl Mpv {
                     frame_cb(MpvEvent::Frame);
                 }
                 (f.rc_free)(rc_ptr.0);
-            })?;
-            mpv.threads.lock().extend([t1, t2]);
+                })?;
+                mpv.threads.lock().push(t2);
+            }
             Ok(mpv)
         }
     }
 
     /// Sets the size frames are rendered at (physical pixels).
     pub fn set_render_size(&self, w: u32, h: u32) {
+        if self.native_wid {
+            return;
+        }
         let mut t = self.render.target.lock();
         let (w, h) = (w.clamp(16, 3840), h.clamp(16, 2160));
         if *t != (w, h) {
@@ -723,6 +754,9 @@ impl Mpv {
 
     /// Forces a re-render of the current frame (e.g. after resize while paused).
     pub fn redraw(&self) {
+        if self.native_wid {
+            return;
+        }
         self.render.force.store(true, Ordering::Relaxed);
         let mut w = self.render.wake.lock();
         *w = true;

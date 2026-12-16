@@ -62,6 +62,7 @@ pub struct Player {
     /// speed to go back to while a press-and-hold plays at 2x
     pub boost: Option<f64>,
     mpv: Option<Arc<Mpv>>,
+    pub native_gpu_active: bool,
     engine_generation: u64,
     foreground: bool,
     in_pip: bool,
@@ -289,6 +290,7 @@ impl Player {
         Self {
             caption_margin: std::cell::Cell::new(CAPTION_MARGIN),
             mpv: None,
+            native_gpu_active: false,
             engine_generation: 0,
             foreground: true,
             in_pip: false,
@@ -482,6 +484,9 @@ impl Player {
             mpv.set("vid", if visible && !self.audio_only { "auto" } else { "no" });
         }
         if !visible {
+            if self.native_gpu_active {
+                super::native_win::hide();
+            }
             // A minimized window keeps its last picture: when it comes back, that shows
             // while mpv reopens the video track, instead of a black frame (#586). A
             // background tab lets go of it (there can be several).
@@ -504,6 +509,8 @@ impl Player {
         self.stop(cx);
         self.engine_generation += 1;
         self.mpv = None;
+        self.native_gpu_active = false;
+        super::native_win::hide();
     }
 
     fn ensure_mpv(&mut self, cx: &mut Context<Self>) -> Option<Arc<Mpv>> {
@@ -514,55 +521,6 @@ impl Player {
         let (tx, rx) = futures::channel::mpsc::unbounded::<MpvEvent>();
         let vol = format!("{}", s.volume.round());
         let ua = crate::api::http::BROWSER_UA;
-        let hw = if s.hwdec { "auto-copy" } else { "no" };
-        let opts: Vec<(&str, &str)> = vec![
-            ("vo", "libmpv"),
-            ("vid", if self.video_visible() { "auto" } else { "no" }),
-            ("hwdec", hw),
-            ("keep-open", "yes"),
-            ("idle", "yes"),
-            ("ytdl", "no"),
-            ("terminal", "no"),
-            ("input-default-bindings", "no"),
-            ("input-vo-keyboard", "no"),
-            ("osc", "no"),
-            ("cache", "yes"),
-            ("demuxer-max-bytes", "48MiB"),
-            ("demuxer-max-back-bytes", BACK_CACHE_SIZE),
-            ("demuxer-readahead-secs", "40"),
-            ("network-timeout", "20"),
-            ("user-agent", ua),
-            ("volume", &vol),
-            ("volume-max", "150"),
-            ("hr-seek", "yes"),
-            ("force-seekable", "yes"),
-            ("audio-client-name", "Stream Tube"),
-            ("sub-font-size", "42"),
-            ("sub-border-size", "2.5"),
-            ("sub-auto", "no"),
-            ("osd-level", "0"),
-            // software render path: convert colors only, never scale on the CPU
-            ("zimg-fast", "yes"),
-            ("zimg-scaler", "bilinear"),
-            ("zimg-dither", "no"),
-            ("zimg-threads", "auto"),
-            ("sws-scaler", "fast-bilinear"),
-            // libswscale's integer SIMD path converts yuv420p to bgr0 in about a quarter
-            // of the CPU time zimg's float pipeline needs (10.7 -> 2.9 ms a frame at
-            // 1080p60 on an M-series Mac), with the same colours
-            ("sws-allow-zimg", "no"),
-            ("sws-fast", "yes"),
-            ("video-sync", "audio"),
-            ("framedrop", "vo"),
-        ];
-        let opts: Vec<(&str, &str)> = opts.into_iter().collect();
-        let proxy = s.proxy.clone();
-        let mut opts_owned: Vec<(String, String)> = opts.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect();
-        opts_owned.push((
-            "af".into(),
-            audio_filter(&s.eq_preset, s.normalize_volume, self.streams.as_ref().and_then(|i| i.loudness_db)),
-        ));
-        // Embedded libmpv can have no default cache directory.
         let cache_dir = store::data_dir().join("playback-cache");
         let cache_dir = match std::fs::create_dir_all(&cache_dir) {
             Ok(()) => cache_dir,
@@ -571,26 +529,126 @@ impl Player {
                 std::env::temp_dir()
             }
         };
-        opts_owned.push(("demuxer-cache-dir".into(), cache_dir.to_string_lossy().into_owned()));
-        // normal videos reach mpv through the app's local stream proxy, which already
-        // uses the user's proxy; mpv itself only fetches live streams directly, and can
-        // only use HTTP proxies (127.0.0.1 is excluded through no_proxy, see main)
-        if crate::store::mpv_http_proxy(&proxy) {
-            opts_owned.push(("http-proxy".into(), proxy));
+        let mut common: Vec<(String, String)> = vec![
+            ("vid".into(), if self.video_visible() { "auto" } else { "no" }.into()),
+            ("keep-open".into(), "yes".into()),
+            ("idle".into(), "yes".into()),
+            ("ytdl".into(), "no".into()),
+            ("terminal".into(), "no".into()),
+            ("input-default-bindings".into(), "no".into()),
+            ("input-vo-keyboard".into(), "no".into()),
+            ("osc".into(), "no".into()),
+            ("cache".into(), "yes".into()),
+            ("demuxer-readahead-secs".into(), "40".into()),
+            ("network-timeout".into(), "20".into()),
+            ("user-agent".into(), ua.into()),
+            ("volume".into(), vol),
+            ("volume-max".into(), "150".into()),
+            ("hr-seek".into(), "yes".into()),
+            ("force-seekable".into(), "yes".into()),
+            ("audio-client-name".into(), "Stream Tube".into()),
+            ("sub-font-size".into(), "42".into()),
+            ("sub-border-size".into(), "2.5".into()),
+            ("sub-auto".into(), "no".into()),
+            ("osd-level".into(), "0".into()),
+            ("video-sync".into(), "audio".into()),
+            ("framedrop".into(), "vo".into()),
+            (
+                "af".into(),
+                audio_filter(&s.eq_preset, s.normalize_volume, self.streams.as_ref().and_then(|i| i.loudness_db)),
+            ),
+            ("demuxer-cache-dir".into(), cache_dir.to_string_lossy().into_owned()),
+        ];
+        if crate::store::mpv_http_proxy(&s.proxy) {
+            common.push(("http-proxy".into(), s.proxy.clone()));
         }
         if let Ok(f) = std::env::var("STREAMTUBE_MPV_LOG") {
-            opts_owned.push(("log-file".into(), f));
+            common.push(("log-file".into(), f));
         }
-        let refs: Vec<(&str, &str)> = opts_owned.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect();
+
         let t_init = std::time::Instant::now();
-        let created = Mpv::new(&refs, move |ev| {
-            let _ = tx.unbounded_send(ev);
-        });
+        let native_hwnd = if cfg!(windows) && s.gpu_mpv_player {
+            super::native_win::ensure_child_hwnd()
+        } else {
+            None
+        };
+        let mut used_native = false;
+        let created = if let Some(hwnd) = native_hwnd {
+            let mut gpu_opts = common.clone();
+            gpu_opts.extend([
+                ("vo".into(), "gpu".into()),
+                ("gpu-api".into(), "d3d11".into()),
+                ("wid".into(), hwnd.to_string()),
+                ("hwdec".into(), if s.hwdec { "auto-safe" } else { "no" }.into()),
+                ("profile".into(), "fast".into()),
+                ("scale".into(), "bilinear".into()),
+                ("cscale".into(), "bilinear".into()),
+                ("dscale".into(), "bilinear".into()),
+                ("dither-depth".into(), "no".into()),
+                ("deband".into(), "no".into()),
+                ("interpolation".into(), "no".into()),
+                ("demuxer-max-bytes".into(), "64MiB".into()),
+                ("demuxer-max-back-bytes".into(), "16MiB".into()),
+            ]);
+            let gpu_refs: Vec<(&str, &str)> = gpu_opts.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect();
+            let tx_wid = tx.clone();
+            match Mpv::new_wid(&gpu_refs, move |ev| {
+                let _ = tx_wid.unbounded_send(ev);
+            }) {
+                Ok(m) => {
+                    used_native = true;
+                    Ok(m)
+                }
+                Err(e) => {
+                    eprintln!("[mpv] native D3D11 init failed, falling back to sw: {e}");
+                    super::native_win::hide();
+                    let mut sw_opts = common;
+                    sw_opts.extend([
+                        ("vo".into(), "libmpv".into()),
+                        ("hwdec".into(), if s.hwdec { "auto-copy" } else { "no" }.into()),
+                        ("demuxer-max-bytes".into(), "48MiB".into()),
+                        ("demuxer-max-back-bytes".into(), BACK_CACHE_SIZE.into()),
+                        ("zimg-fast".into(), "yes".into()),
+                        ("zimg-scaler".into(), "bilinear".into()),
+                        ("zimg-dither".into(), "no".into()),
+                        ("zimg-threads".into(), "auto".into()),
+                        ("sws-scaler".into(), "fast-bilinear".into()),
+                        ("sws-allow-zimg".into(), "no".into()),
+                        ("sws-fast".into(), "yes".into()),
+                    ]);
+                    let sw_refs: Vec<(&str, &str)> = sw_opts.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect();
+                    Mpv::new(&sw_refs, move |ev| {
+                        let _ = tx.unbounded_send(ev);
+                    })
+                }
+            }
+        } else {
+            super::native_win::hide();
+            let mut sw_opts = common;
+            sw_opts.extend([
+                ("vo".into(), "libmpv".into()),
+                ("hwdec".into(), if s.hwdec { "auto-copy" } else { "no" }.into()),
+                ("demuxer-max-bytes".into(), "48MiB".into()),
+                ("demuxer-max-back-bytes".into(), BACK_CACHE_SIZE.into()),
+                ("zimg-fast".into(), "yes".into()),
+                ("zimg-scaler".into(), "bilinear".into()),
+                ("zimg-dither".into(), "no".into()),
+                ("zimg-threads".into(), "auto".into()),
+                ("sws-scaler".into(), "fast-bilinear".into()),
+                ("sws-allow-zimg".into(), "no".into()),
+                ("sws-fast".into(), "yes".into()),
+            ]);
+            let sw_refs: Vec<(&str, &str)> = sw_opts.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect();
+            Mpv::new(&sw_refs, move |ev| {
+                let _ = tx.unbounded_send(ev);
+            })
+        };
         if crate::perf::on() {
             eprintln!("[mpv] engine created in {:?}", t_init.elapsed());
         }
         match created {
             Ok(m) => {
+                self.native_gpu_active = used_native;
                 self.mpv = Some(m.clone());
                 self.engine_generation += 1;
                 self.apply_ab_loop();
@@ -824,7 +882,11 @@ impl Player {
                     cx.notify();
                 }
             }
-            MpvEvent::Shutdown => self.mpv = None,
+            MpvEvent::Shutdown => {
+                self.mpv = None;
+                self.native_gpu_active = false;
+                super::native_win::hide();
+            }
         }
         if tracked {
             self.sync_idle(cx);
@@ -1053,7 +1115,7 @@ impl Player {
     /// without an EndFile event. Compare rendered pictures with the media clock.
     fn recover_stalled_picture(&mut self, cx: &mut Context<Self>) -> bool {
         let (Some(mpv), Some(info)) = (&self.mpv, &self.streams) else { return false };
-        if !self.video_visible() || self.audio_only || self.loading || self.paused || self.buffering || self.seeking || self.eof || self.error.is_some()
+        if mpv.is_native_wid() || !self.video_visible() || self.audio_only || self.loading || self.paused || self.buffering || self.seeking || self.eof || self.error.is_some()
             || info.is_live || (!info.hls_only && info.video.is_empty() && info.muxed.is_empty())
             || (self.duration > 0.0 && self.duration - self.time < 2.0)
         {
@@ -1692,7 +1754,14 @@ impl Player {
         let s = store::settings_snapshot();
         self.loop_video = s.loop_video;
         if let Some(m) = &self.mpv {
-            m.set("hwdec", if s.hwdec { "auto-copy" } else { "no" });
+            let hw_val = if m.is_native_wid() {
+                if s.hwdec { "auto-safe" } else { "no" }
+            } else if s.hwdec {
+                "auto-copy"
+            } else {
+                "no"
+            };
+            m.set("hwdec", hw_val);
             m.set(
                 "af",
                 &audio_filter(&s.eq_preset, s.normalize_volume, self.streams.as_ref().and_then(|i| i.loudness_db)),
@@ -1792,6 +1861,31 @@ impl Player {
             }
         }
         None
+    }
+
+    pub fn toggle_gpu_player(&mut self, cx: &mut Context<Self>) {
+        store::update_settings(|s| s.gpu_mpv_player ^= true);
+        let time = self.time;
+        let video = self.video.clone();
+        let has_streams = self.streams.is_some();
+        self.engine_generation += 1;
+        self.mpv = None;
+        self.native_gpu_active = false;
+        super::native_win::hide();
+        if let Some(old) = self.frame.take() {
+            cx.drop_image(old, None);
+        }
+        for frame in self.old_frames.drain(..) {
+            cx.drop_image(frame, None);
+        }
+        if has_streams {
+            if self.ensure_mpv(cx).is_some() {
+                self.load_current(Some(time), true, cx);
+            }
+        } else if let Some(v) = video {
+            self.play(v, Some(time), cx);
+        }
+        cx.notify();
     }
 
     pub fn set_quality(&mut self, q: u32, cx: &mut Context<Self>) {
@@ -2429,6 +2523,8 @@ impl Player {
         if let Some(m) = &self.mpv {
             let _ = m.command(&["stop"]);
         }
+        self.native_gpu_active = false;
+        super::native_win::hide();
         self.ab_a = None;
         self.ab_b = None;
         self.apply_ab_loop();

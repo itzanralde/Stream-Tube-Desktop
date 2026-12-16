@@ -48,6 +48,13 @@ jobs:
       - name: Test
         run: cargo test --release --locked
 
+      - name: Upload built exe
+        uses: actions/upload-artifact@v7
+        with:
+          name: streamtube-exe
+          path: target/release/streamtube.exe
+          if-no-files-found: error
+
       - name: Get libmpv
         if: inputs.package
         shell: pwsh

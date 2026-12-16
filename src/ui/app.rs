@@ -1346,6 +1346,15 @@ impl Render for Shell {
         if (f32::from(window.rem_size()) - f32::from(rem)).abs() > 0.01 {
             window.set_rem_size(rem);
         }
+        #[cfg(windows)]
+        {
+            use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+            if let Ok(h) = HasWindowHandle::window_handle(window) {
+                if let RawWindowHandle::Win32(w) = h.as_raw() {
+                    crate::player::native_win::set_parent_hwnd(w.hwnd.get());
+                }
+            }
+        }
         let a = self.app.read(cx);
         let music = super::music::state(cx);
         // music mode's "Now playing" shows the cover art unless the video is asked
@@ -1355,6 +1364,12 @@ impl Render for Shell {
             Route::Shorts(_) => true,
             _ => false,
         };
+        let has_open_menu = cx.try_global::<OpenMenu>().and_then(|m| m.0.as_ref()).is_some();
+        let app_overlay = a.dialog.is_some() || a.drawer_open || a.show_suggestions || a.dl_panel || has_open_menu;
+        crate::player::native_win::set_app_overlay_open(app_overlay);
+        if !has_slot || crate::ui::pip::handle(cx).is_some() || app_overlay {
+            crate::player::native_win::hide();
+        }
         let clip = cx.global::<crate::ui::slot::PageClip>().0.clone();
         let main = has_slot.then(|| crate::ui::pip::main_surface(&a.main_view, cx).clip(clip.clone()));
         // only over a thumbnail drawn on this page (the slot is cleared when a
