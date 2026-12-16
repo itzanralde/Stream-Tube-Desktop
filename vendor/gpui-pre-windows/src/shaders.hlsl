@@ -1198,9 +1198,11 @@ SubpixelSpriteFragmentOutput subpixel_sprite_fragment(MonochromeSpriteFragmentIn
     }
     float3 alpha_corrected = apply_contrast_and_gamma_correction3(sample, input.color.rgb, subpixel_enhanced_contrast, gamma_ratios);
 
+    float3 cov = input.color.a * alpha_corrected;
+    float text_alpha = max(cov.r, max(cov.g, cov.b));
     SubpixelSpriteFragmentOutput output;
-    output.foreground = float4(input.color.rgb, 1.0f);
-    output.alpha = float4(input.color.a * alpha_corrected, 1.0f);
+    output.foreground = float4(input.color.rgb, text_alpha);
+    output.alpha = float4(cov, text_alpha);
     return output;
 }
 

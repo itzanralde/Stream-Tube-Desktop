@@ -608,15 +608,8 @@ impl Render for PlayerView {
         let show = self.controls_visible(paused) || mini && self.hovering;
         let captions = pl.caption.is_some() && !audio_only;
         let ui = *cx.global::<UiState>();
-        let native_gpu = cfg!(windows) && pl.native_gpu_active && !mini && !self.pip && !ui.shorts;
-        let show_stats = pl.show_stats;
-        let occluded = pl.loading
-            || self.menu.is_some()
-            || ui.drawer_open
-            || error.is_some()
-            || audio_only
-            || show_stats
-            || super::native_win::app_overlay_open();
+        let pip_closed = crate::ui::pip::handle(cx).is_none();
+        let native_gpu = cfg!(windows) && pl.native_gpu_active && (self.pip || pip_closed);
         let scale = window.scale_factor();
         let view = cx.entity().downgrade();
         let settings = store::settings_snapshot();
@@ -630,11 +623,9 @@ impl Render for PlayerView {
             && !self.pip;
         let aspect = if full_height { aspect.without_zoom() } else { aspect };
         let auto_trim = pl.auto_crop.trim;
-        let short_cover = video.as_ref().filter(|_| ui.shorts && !mini && !self.pip && !audio_only && (pl.loading || frame.is_none()) && error.is_none());
+        let short_cover = video.as_ref().filter(|_| ui.shorts && !mini && !self.pip && !audio_only && (pl.loading || (!native_gpu && frame.is_none())) && error.is_none());
         let picture = frame.clone().filter(|_| !audio_only && short_cover.is_none());
-        let caption_margin = if native_gpu {
-            CAPTION_MARGIN
-        } else {
+        let caption_margin = {
             let (r, s) = (self.root_bounds.get(), self.seek_bounds.get());
             let rh = f32::from(r.size.height);
             let lift = f32::from(r.origin.y + r.size.height - s.origin.y) + 10.0;
@@ -982,24 +973,36 @@ impl Render for PlayerView {
                 cx.listener(|this, _: &MouseUpEvent, _, cx| this.finish_drag(cx)),
             );
 
-        if native_gpu {
-            let page_clip = cx.try_global::<crate::ui::slot::PageClip>().and_then(|c| c.0.get());
-            let top_radius_px = if round_all { (12.0 * scale).round() as i32 } else { 0 };
-            let video_area = div()
-                .id("native-video-area")
-                .relative()
-                .flex_1()
-                .w_full()
-                .min_h_0()
-                .bg(black())
-                .when(round_all, |d| d.rounded_t(radius))
-                .overflow_hidden()
-                .child(
-                    canvas(
-                        move |bounds, _, _| {
-                            if occluded {
-                                super::native_win::hide();
-                            } else {
+        let show_native_video = native_gpu && !loading && !audio_only && error.is_none() && short_cover.is_none();
+        let page_clip = (!mini && !self.pip)
+            .then(|| cx.try_global::<crate::ui::slot::PageClip>().and_then(|c| c.0.get()))
+            .flatten();
+        #[cfg(windows)]
+        let window_hwnd: isize = {
+            use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+            match HasWindowHandle::window_handle(window) {
+                Ok(h) => match h.as_raw() {
+                    RawWindowHandle::Win32(w) => w.hwnd.get(),
+                    _ => 0,
+                },
+                Err(_) => 0,
+            }
+        };
+        #[cfg(not(windows))]
+        let window_hwnd: isize = 0;
+
+        // ── video surface ──
+        let surface = div()
+            .absolute()
+            .inset_0()
+            .when(mini, |d| d.rounded_t(radius))
+            .when(round_all, |d| d.rounded_xl())
+            .bg(if show_native_video { Hsla { h: 0.0, s: 0.0, l: 0.0, a: -1.0 } } else { black() })
+            .child(
+                canvas(
+                    move |bounds, _, _| {
+                        if native_gpu {
+                            if show_native_video {
                                 let x = (f32::from(bounds.origin.x) * scale).round() as i32;
                                 let y = (f32::from(bounds.origin.y) * scale).round() as i32;
                                 let w = (f32::from(bounds.size.width) * scale).round() as i32;
@@ -1011,134 +1014,14 @@ impl Render for PlayerView {
                                     let cy1 = ((f32::from(c.origin.y) + f32::from(c.size.height)) * scale).round() as i32;
                                     (cx0, cy0, cx1, cy1)
                                 });
-                                super::native_win::update_rect(x, y, w, h, clip, top_radius_px);
+                                super::native_win::update_rect_for(window_hwnd, x, y, w, h, clip);
+                            } else {
+                                super::native_win::hide();
                             }
-                        },
-                        move |_, _, window, _| {
-                            window.on_mouse_event(move |event: &MouseUpEvent, phase, _, cx| {
-                                if phase == DispatchPhase::Capture && event.button == MouseButton::Left {
-                                    let _ = view.update(cx, |view, cx| view.finish_pointer_press(cx));
-                                }
-                            });
-                        },
-                    )
-                    .absolute()
-                    .size_full(),
-                )
-                .child(click_layer)
-                .children(audio_only_layer)
-                .children(status_overlay)
-                .when(show_stats, |d| d.child(self.render_stats(cx)));
-
-            let pl_sb = self.player.read(cx);
-            let prompt = pl_sb.sb_prompt.clone();
-            let highlight = pl_sb.highlight().cloned().filter(|h| pl_sb.time < h.start && pl_sb.time < 30.0);
-            let sb_bar: Option<AnyElement> = if let Some(seg) = prompt {
-                let pp = self.player.clone();
-                let end = seg.end;
-                Some(
-                    div()
-                        .w_full()
-                        .flex_none()
-                        .bg(rgb(0x0f0f0f))
-                        .px_3()
-                        .pt_1p5()
-                        .flex()
-                        .justify_end()
-                        .child(
-                            div()
-                                .id("sb-skip")
-                                .flex()
-                                .items_center()
-                                .gap_2()
-                                .px_3()
-                                .py_1()
-                                .rounded_md()
-                                .bg(hsla(0., 0., 1., 0.1))
-                                .border_1()
-                                .border_color(hsla(0., 0., 1., 0.2))
-                                .text_color(white())
-                                .text_xs()
-                                .cursor_pointer()
-                                .child(div().size_2().rounded_full().bg(rgb(services::sponsor_category_color(&seg.category))))
-                                .child(tf!("Skip {0}", translate(services::sponsor_category_name(&seg.category))))
-                                .child(icon("skip-forward").size_4().text_color(white()))
-                                .on_click(move |_, _, cx| {
-                                    cx.stop_propagation();
-                                    pp.update(cx, |p, _| p.seek_to(end));
-                                }),
-                        )
-                        .into_any_element(),
-                )
-            } else if let Some(h) = highlight {
-                let pp = self.player.clone();
-                let start = h.start;
-                Some(
-                    div()
-                        .w_full()
-                        .flex_none()
-                        .bg(rgb(0x0f0f0f))
-                        .px_3()
-                        .pt_1p5()
-                        .flex()
-                        .justify_end()
-                        .child(
-                            div()
-                                .id("sb-hl")
-                                .flex()
-                                .items_center()
-                                .gap_2()
-                                .px_3()
-                                .py_1()
-                                .rounded_md()
-                                .bg(hsla(0., 0., 1., 0.1))
-                                .text_color(white())
-                                .text_xs()
-                                .cursor_pointer()
-                                .child(icon("sparkles").size_4().text_color(rgb(0xff1684)))
-                                .child(translate("Jump to highlight"))
-                                .on_click(move |_, _, cx| {
-                                    cx.stop_propagation();
-                                    pp.update(cx, |p, _| p.seek_to(start));
-                                }),
-                        )
-                        .into_any_element(),
-                )
-            } else {
-                None
-            };
-
-            if !show {
-                self.vol_hover = false;
-            }
-            root = root.flex().flex_col().child(video_area);
-            if !ui.fullscreen || show {
-                root = root
-                    .children(sb_bar)
-                    .child(self.render_controls(time, duration, ui, true, window, cx));
-            }
-            if let Some(m) = self.menu {
-                root = root.child(self.render_menu(m, cx));
-            }
-            let _ = p;
-            return root.into_any_element();
-        }
-
-        if !mini && !self.pip {
-            super::native_win::hide();
-        }
-
-        // ── video surface ──
-        let surface = div()
-            .absolute()
-            .inset_0()
-            .when(mini, |d| d.rounded_t(radius))
-            .when(round_all, |d| d.rounded_xl())
-            .bg(black())
-            .child(
-                canvas(
-                    move |bounds, _, _| {
-                        if let Some(m) = &mpv {
+                        } else if let Some(m) = &mpv {
+                            if !mini && !pip && pip_closed {
+                                super::native_win::hide();
+                            }
                             let (vw, vh) = (vsize.0 as f32, vsize.1 as f32);
                             if vw > 0.0 && vh > 0.0 {
                                 let aw = f32::from(bounds.size.width) * scale;
@@ -1155,39 +1038,41 @@ impl Render for PlayerView {
                         }
                     },
                     move |bounds, _, window, _| {
-                        if let Some(f) = picture {
-                            let dims = f.size(0);
-                            let fsize = (i32::from(dims.width) as f32, i32::from(dims.height) as f32);
-                            let (region, fit) = aspect::resolve(aspect, fsize, (vsize.0 as f32, vsize.1 as f32), auto_trim);
-                            let layout = aspect::layout((f32::from(bounds.size.width), f32::from(bounds.size.height)), fsize, region, fit);
-                            let (x, y, w, h) = layout;
-                            let image = Bounds::new(bounds.origin + point(px(x), px(y)), size(px(w), px(h)));
-                            let clip = if full_height {
-                                let (x, y, w, h) = region.in_frame(layout);
-                                let visible = Bounds::new(bounds.origin + point(px(x), px(y)), size(px(w), px(h)));
-                                bounds.intersect(&visible)
-                            } else {
-                                bounds
-                            };
-                            let s = window.scale_factor();
-                            let snap = |b: Bounds<Pixels>| {
-                                let x0 = (f32::from(b.origin.x) * s).round() / s;
-                                let y0 = (f32::from(b.origin.y) * s).round() / s;
-                                let x1 = ((f32::from(b.origin.x) + f32::from(b.size.width)) * s).round() / s;
-                                let y1 = ((f32::from(b.origin.y) + f32::from(b.size.height)) * s).round() / s;
-                                Bounds::new(point(px(x0), px(y0)), size(px((x1 - x0).max(0.0)), px((y1 - y0).max(0.0))))
-                            };
-                            let image = snap(image);
-                            let picture_area = {
-                                let (px_, py_, pw_, ph_) = region.in_frame(layout);
-                                let inset = 1.0 / s;
-                                Bounds::new(
-                                    bounds.origin + point(px(px_ + inset), px(py_ + inset)),
-                                    size(px((pw_ - 2.0 * inset).max(0.0)), px((ph_ - 2.0 * inset).max(0.0))),
-                                )
-                            };
-                            let clip = snap(clip.intersect(&picture_area));
-                            let _ = window.paint_image(clip, image, corners, f, 0, false);
+                        if !native_gpu {
+                            if let Some(f) = picture {
+                                let dims = f.size(0);
+                                let fsize = (i32::from(dims.width) as f32, i32::from(dims.height) as f32);
+                                let (region, fit) = aspect::resolve(aspect, fsize, (vsize.0 as f32, vsize.1 as f32), auto_trim);
+                                let layout = aspect::layout((f32::from(bounds.size.width), f32::from(bounds.size.height)), fsize, region, fit);
+                                let (x, y, w, h) = layout;
+                                let image = Bounds::new(bounds.origin + point(px(x), px(y)), size(px(w), px(h)));
+                                let clip = if full_height {
+                                    let (x, y, w, h) = region.in_frame(layout);
+                                    let visible = Bounds::new(bounds.origin + point(px(x), px(y)), size(px(w), px(h)));
+                                    bounds.intersect(&visible)
+                                } else {
+                                    bounds
+                                };
+                                let s = window.scale_factor();
+                                let snap = |b: Bounds<Pixels>| {
+                                    let x0 = (f32::from(b.origin.x) * s).round() / s;
+                                    let y0 = (f32::from(b.origin.y) * s).round() / s;
+                                    let x1 = ((f32::from(b.origin.x) + f32::from(b.size.width)) * s).round() / s;
+                                    let y1 = ((f32::from(b.origin.y) + f32::from(b.size.height)) * s).round() / s;
+                                    Bounds::new(point(px(x0), px(y0)), size(px((x1 - x0).max(0.0)), px((y1 - y0).max(0.0))))
+                                };
+                                let image = snap(image);
+                                let picture_area = {
+                                    let (px_, py_, pw_, ph_) = region.in_frame(layout);
+                                    let inset = 1.0 / s;
+                                    Bounds::new(
+                                        bounds.origin + point(px(px_ + inset), px(py_ + inset)),
+                                        size(px((pw_ - 2.0 * inset).max(0.0)), px((ph_ - 2.0 * inset).max(0.0))),
+                                    )
+                                };
+                                let clip = snap(clip.intersect(&picture_area));
+                                let _ = window.paint_image(clip, image, corners, f, 0, false);
+                            }
                         }
                         window.on_mouse_event(move |event: &MouseUpEvent, phase, _, cx| {
                             if phase == DispatchPhase::Capture && event.button == MouseButton::Left {
@@ -1347,7 +1232,7 @@ impl Render for PlayerView {
                     );
                 }
             }
-            root = root.child(self.render_controls(time, duration, ui, false, window, cx));
+            root = root.child(self.render_controls(time, duration, ui, window, cx));
         }
         if let Some(m) = self.menu {
             root = root.child(self.render_menu(m, cx));
@@ -2128,7 +2013,7 @@ impl PlayerView {
             })
     }
 
-    fn render_controls(&mut self, time: f64, duration: f64, ui: UiState, docked: bool, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_controls(&mut self, time: f64, duration: f64, ui: UiState, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = pal(cx);
         let pl = self.player.read(cx);
         let gpu_on = pl.native_gpu_active;
@@ -2715,41 +2600,29 @@ impl PlayerView {
             .px_3()
             // only where the video itself has rounded corners (#377)
             .when(!self.pip && !ui.fullscreen && !ui.windowed && !st.theater_mode, |d| d.rounded_b_xl())
-            .when(docked, |d| {
-                d.relative()
-                    .w_full()
-                    .flex_none()
-                    .pt(px(4.))
-                    .pb(px(2.))
-                    .bg(rgb(0x0f0f0f))
-                    .border_t_1()
-                    .border_color(hsla(0., 0., 1., 0.08))
-            })
-            .when(!docked, |d| {
-                d.absolute()
-                    .left_0()
-                    .right_0()
-                    .bottom_0()
-                    .pt(px(36.))
-                    .bg(linear_gradient(
+            .absolute()
+            .left_0()
+            .right_0()
+            .bottom_0()
+            .pt(px(36.))
+            .bg(linear_gradient(
+                0.,
+                linear_color_stop(
+                    hsla(
                         0.,
-                        linear_color_stop(
-                            hsla(
-                                0.,
-                                0.,
-                                0.,
-                                match store::settings_snapshot().controls_shade.as_str() {
-                                    "light" => 0.45,
-                                    "strong" => 0.92,
-                                    _ => 0.75,
-                                },
-                            ),
-                            0.,
-                        ),
-                        linear_color_stop(hsla(0., 0., 0., 0.), 1.),
-                    ))
-            })
-            .children(if docked { None } else { preview })
+                        0.,
+                        0.,
+                        match store::settings_snapshot().controls_shade.as_str() {
+                            "light" => 0.45,
+                            "strong" => 0.92,
+                            _ => 0.75,
+                        },
+                    ),
+                    0.,
+                ),
+                linear_color_stop(hsla(0., 0., 0., 0.), 1.),
+            ))
+            .children(preview)
             .child(
                 div()
                     .id("seek-wrap")
@@ -3195,10 +3068,7 @@ impl PlayerView {
                                 Menu::Ambient => {
                                     store::update_settings(|s| s.ambient_mode = on);
                                     t.player.update(cx, |p, cx| {
-                                        if !on {
-                                            p.ambient = None;
-                                        }
-                                        cx.notify()
+                                        p.apply_settings(cx);
                                     });
                                     cx.refresh_windows();
                                 }

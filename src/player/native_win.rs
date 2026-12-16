@@ -5,7 +5,7 @@ mod imp {
     use parking_lot::Mutex;
     use std::ffi::c_void;
     use std::sync::OnceLock;
-    use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+    use std::sync::atomic::{AtomicIsize, Ordering};
 
     #[link(name = "kernel32")]
     unsafe extern "system" {
@@ -29,6 +29,7 @@ mod imp {
             instance: isize,
             param: *mut c_void,
         ) -> isize;
+        fn SetParent(hwnd_child: isize, hwnd_new_parent: isize) -> isize;
         fn SetWindowPos(hwnd: isize, insert_after: isize, x: i32, y: i32, cx: i32, cy: i32, flags: u32) -> i32;
         fn ShowWindow(hwnd: isize, cmd_show: i32) -> i32;
         fn SetWindowRgn(hwnd: isize, hrgn: isize, redraw: i32) -> i32;
@@ -41,9 +42,7 @@ mod imp {
     #[link(name = "gdi32")]
     unsafe extern "system" {
         fn GetStockObject(i: i32) -> isize;
-        fn CreateRoundRectRgn(x1: i32, y1: i32, x2: i32, y2: i32, w: i32, h: i32) -> isize;
         fn CreateRectRgn(x1: i32, y1: i32, x2: i32, y2: i32) -> isize;
-        fn CombineRgn(dst: isize, src1: isize, src2: isize, mode: i32) -> i32;
         fn DeleteObject(obj: isize) -> i32;
     }
 
@@ -72,7 +71,6 @@ mod imp {
     const SWP_NOACTIVATE: u32 = 0x0010;
     const SWP_NOZORDER: u32 = 0x0004;
     const BLACK_BRUSH: i32 = 4;
-    const RGN_AND: i32 = 1;
     const WM_ERASEBKGND: u32 = 0x0014;
 
     const CLASS_NAME: &[u16] = &[
@@ -84,26 +82,14 @@ mod imp {
 
     static PARENT_HWND: AtomicIsize = AtomicIsize::new(0);
     static CHILD_HWND: AtomicIsize = AtomicIsize::new(0);
-    static APP_OVERLAY_OPEN: AtomicBool = AtomicBool::new(false);
     static CLASS_REGISTERED: OnceLock<bool> = OnceLock::new();
 
-    #[derive(Clone, Copy, PartialEq, Eq)]
+    #[derive(Clone, Copy, PartialEq, Eq, Default)]
     struct RectState {
+        parent: isize,
         rect: (i32, i32, i32, i32),
         clip: Option<(i32, i32, i32, i32)>,
-        radius: i32,
         visible: bool,
-    }
-
-    impl Default for RectState {
-        fn default() -> Self {
-            Self {
-                rect: (0, 0, 0, 0),
-                clip: None,
-                radius: 0,
-                visible: false,
-            }
-        }
     }
 
     fn rect_state() -> &'static Mutex<RectState> {
@@ -124,15 +110,23 @@ mod imp {
         }
     }
 
-    pub fn set_app_overlay_open(open: bool) {
-        APP_OVERLAY_OPEN.store(open, Ordering::Relaxed);
-        if open {
-            hide();
+    /// Moves the native video child window back to the main window and hides it,
+    /// so closing a PiP window never destroys `mpv`'s `wid`.
+    pub fn reparent_to_main() {
+        let child = CHILD_HWND.load(Ordering::Relaxed);
+        if child == 0 || unsafe { IsWindow(child) == 0 } {
+            return;
         }
-    }
-
-    pub fn app_overlay_open() -> bool {
-        APP_OVERLAY_OPEN.load(Ordering::Relaxed)
+        unsafe {
+            ShowWindow(child, SW_HIDE);
+        }
+        let main = PARENT_HWND.load(Ordering::Relaxed);
+        if main != 0 && unsafe { IsWindow(main) != 0 && GetParent(child) != main } {
+            unsafe {
+                SetParent(child, main);
+            }
+        }
+        *rect_state().lock() = RectState::default();
     }
 
     pub fn ensure_child_hwnd() -> Option<isize> {
@@ -141,10 +135,11 @@ mod imp {
             return None;
         }
         let existing = CHILD_HWND.load(Ordering::Relaxed);
-        if existing != 0 && unsafe { IsWindow(existing) != 0 && GetParent(existing) == parent } {
-            return Some(existing);
-        }
         if existing != 0 && unsafe { IsWindow(existing) != 0 } {
+            let cur_parent = unsafe { GetParent(existing) };
+            if cur_parent != 0 && unsafe { IsWindow(cur_parent) != 0 } {
+                return Some(existing);
+            }
             unsafe {
                 DestroyWindow(existing);
             }
@@ -196,8 +191,8 @@ mod imp {
         Some(hwnd)
     }
 
-    pub fn update_rect(x: i32, y: i32, w: i32, h: i32, clip: Option<(i32, i32, i32, i32)>, top_radius: i32) {
-        if APP_OVERLAY_OPEN.load(Ordering::Relaxed) || w < 16 || h < 16 {
+    pub fn update_rect_for(parent_hwnd: isize, x: i32, y: i32, w: i32, h: i32, clip: Option<(i32, i32, i32, i32)>) {
+        if w < 16 || h < 16 {
             hide();
             return;
         }
@@ -213,14 +208,28 @@ mod imp {
         if child == 0 || unsafe { IsWindow(child) == 0 } {
             return;
         }
-        let new_rect = (x, y, w, h);
-        let top_radius = top_radius.max(0);
+        let target_parent = if parent_hwnd != 0 && unsafe { IsWindow(parent_hwnd) != 0 } {
+            parent_hwnd
+        } else {
+            PARENT_HWND.load(Ordering::Relaxed)
+        };
+        if target_parent == 0 {
+            return;
+        }
         let mut st = rect_state().lock();
-        if st.visible && st.rect == new_rect && st.clip == clip && st.radius == top_radius {
+        if unsafe { GetParent(child) != target_parent } {
+            unsafe {
+                ShowWindow(child, SW_HIDE);
+                SetParent(child, target_parent);
+            }
+            *st = RectState::default();
+        }
+        let new_rect = (x, y, w, h);
+        if st.visible && st.parent == target_parent && st.rect == new_rect && st.clip == clip {
             return;
         }
         let pos_changed = st.rect != new_rect;
-        let rgn_changed = st.rect != new_rect || st.clip != clip || st.radius != top_radius;
+        let rgn_changed = st.rect != new_rect || st.clip != clip;
 
         if pos_changed {
             unsafe {
@@ -229,38 +238,17 @@ mod imp {
         }
         if rgn_changed {
             unsafe {
-                let rgn = if top_radius > 0 {
-                    let round = CreateRoundRectRgn(0, 0, w + 1, h + top_radius + 1, top_radius * 2, top_radius * 2);
-                    let rect = CreateRectRgn(0, 0, w, h);
-                    if round != 0 && rect != 0 {
-                        CombineRgn(round, round, rect, RGN_AND);
-                        DeleteObject(rect);
-                        round
-                    } else {
-                        if round != 0 {
-                            DeleteObject(round);
-                        }
-                        rect
+                if let Some((cx0, cy0, cx1, cy1)) = clip {
+                    let lx0 = (cx0 - x).clamp(0, w);
+                    let ly0 = (cy0 - y).clamp(0, h);
+                    let lx1 = (cx1 - x).clamp(0, w);
+                    let ly1 = (cy1 - y).clamp(0, h);
+                    let clip_rgn = CreateRectRgn(lx0, ly0, lx1, ly1);
+                    if clip_rgn != 0 && SetWindowRgn(child, clip_rgn, 1) == 0 {
+                        DeleteObject(clip_rgn);
                     }
                 } else {
-                    CreateRectRgn(0, 0, w, h)
-                };
-
-                if rgn != 0 {
-                    if let Some((cx0, cy0, cx1, cy1)) = clip {
-                        let lx0 = (cx0 - x).max(0);
-                        let ly0 = (cy0 - y).max(0);
-                        let lx1 = (cx1 - x).min(w);
-                        let ly1 = (cy1 - y).min(h);
-                        let clip_rgn = CreateRectRgn(lx0, ly0, lx1, ly1);
-                        if clip_rgn != 0 {
-                            CombineRgn(rgn, rgn, clip_rgn, RGN_AND);
-                            DeleteObject(clip_rgn);
-                        }
-                    }
-                    if SetWindowRgn(child, rgn, 1) == 0 {
-                        DeleteObject(rgn);
-                    }
+                    SetWindowRgn(child, 0, 1);
                 }
             }
         }
@@ -269,9 +257,9 @@ mod imp {
                 ShowWindow(child, SW_SHOWNA);
             }
         }
+        st.parent = target_parent;
         st.rect = new_rect;
         st.clip = clip;
-        st.radius = top_radius;
         st.visible = true;
     }
 
@@ -295,15 +283,12 @@ mod imp {
 #[cfg(not(windows))]
 mod imp {
     pub fn set_parent_hwnd(_hwnd: isize) {}
-    pub fn set_app_overlay_open(_open: bool) {}
-    pub fn app_overlay_open() -> bool {
-        false
-    }
+    pub fn reparent_to_main() {}
     pub fn ensure_child_hwnd() -> Option<isize> {
         None
     }
-    pub fn update_rect(_x: i32, _y: i32, _w: i32, _h: i32, _clip: Option<(i32, i32, i32, i32)>, _top_radius: i32) {}
+    pub fn update_rect_for(_parent_hwnd: isize, _x: i32, _y: i32, _w: i32, _h: i32, _clip: Option<(i32, i32, i32, i32)>) {}
     pub fn hide() {}
 }
 
-pub use imp::{app_overlay_open, ensure_child_hwnd, hide, set_app_overlay_open, set_parent_hwnd, update_rect};
+pub use imp::{ensure_child_hwnd, hide, reparent_to_main, set_parent_hwnd, update_rect_for};

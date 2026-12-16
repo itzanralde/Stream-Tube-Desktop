@@ -945,6 +945,22 @@ impl Background {
             BackgroundTag::Checkerboard => self.solid.is_transparent(),
         }
     }
+
+    /// True when this background carries the sentinel negative alpha (`a < 0.0`)
+    /// instructing the Windows DirectComposition renderer to punch a transparent
+    /// hole (`RGBA = 0`) for an underlying native child window (e.g. D3D11 mpv).
+    #[inline]
+    pub fn is_hole_punch(&self) -> bool {
+        matches!(self.tag, BackgroundTag::Solid) && self.solid.a < 0.0
+    }
+
+    /// Replaces the hole-punch sentinel alpha with opaque `1.0` so the quad
+    /// fragment shader emits anti-aliased shape coverage (`0..1`) for the
+    /// destination-out hole blend state.
+    #[inline]
+    pub fn as_hole_mask(&mut self) {
+        self.solid.a = 1.0;
+    }
 }
 
 impl From<Hsla> for Background {

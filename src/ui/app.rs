@@ -1364,10 +1364,8 @@ impl Render for Shell {
             Route::Shorts(_) => true,
             _ => false,
         };
-        let has_open_menu = cx.try_global::<OpenMenu>().and_then(|m| m.0.as_ref()).is_some();
-        let app_overlay = a.dialog.is_some() || a.drawer_open || a.show_suggestions || a.dl_panel || has_open_menu;
-        crate::player::native_win::set_app_overlay_open(app_overlay);
-        if !has_slot || crate::ui::pip::handle(cx).is_some() || app_overlay {
+        let has_mini = !has_slot && !music.on && crate::ui::pip::handle(cx).is_none() && AppView::mini_video(player(cx).read(cx)).is_some();
+        if !has_slot && !has_mini && crate::ui::pip::handle(cx).is_none() {
             crate::player::native_win::hide();
         }
         let clip = cx.global::<crate::ui::slot::PageClip>().0.clone();
@@ -1380,7 +1378,7 @@ impl Render for Shell {
         });
         // the same conditions as `AppView::render_mini_player` (fullscreen is a watch page)
         // in music mode the bar along the bottom takes the mini player's place
-        let mini = (!has_slot && !music.on && AppView::mini_video(player(cx).read(cx)).is_some()).then(|| {
+        let mini = has_mini.then(|| {
             let slot = cx.global::<crate::ui::slot::MiniSlot>().0.clone();
             crate::ui::slot::SlotFollower::with_slot(slot, a.mini_view.clone())
         });

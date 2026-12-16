@@ -2242,7 +2242,7 @@ impl Render for WatchPage {
             .when(!theater, |d| d.rounded_xl().overflow_hidden())
             .when(full_height, |d| d.w_full().h_full())
             .when_some(glow, |d, color| {
-                d.shadow(vec![BoxShadow { color, offset: point(px(0.), px(0.)), blur_radius: px(90.), spread_radius: px(12.), inset: false }])
+                d.shadow(vec![BoxShadow { color, offset: point(px(0.), px(0.)), blur_radius: px(64.), spread_radius: px(12.), inset: false }])
             })
             .child(crate::ui::slot::player_slot(cx));
 

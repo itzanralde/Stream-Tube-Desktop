@@ -1005,6 +1005,86 @@ pub(super) fn prefetch_opening(master_url: &str, max_height: u32, audio: Option<
     });
 }
 
+/// Starts fetching what mpv will ask for near `target_time` (used before a
+/// SponsorBlock skip) without invalidating existing opening prefetch slots.
+pub(super) fn prefetch_seek_target(master_url: &str, max_height: u32, audio: Option<&str>, prefer_avc: bool, target_time: f64) {
+    let generation = {
+        let mut o = OPENING.lock();
+        o.get_or_insert_with(Opening::default).generation
+    };
+    let master_url = master_url.to_owned();
+    let audio = audio.map(str::to_owned);
+    std::thread::spawn(move || {
+        let master = PLAYLISTS.lock().iter().find(|(key, _)| *key == master_url).map(|(_, t)| t.clone()).or_else(|| fetch_text(&master_url));
+        let Some(master) = master else { return };
+        let Some(selected) = select_master(&master, max_height, audio.as_deref(), prefer_avc) else { return };
+        let mut prefetched_urls = Vec::new();
+        for uri in rendition_uris(&selected) {
+            let Some(url) = playlist_url(&master_url, &uri) else { continue };
+            let text = PLAYLISTS.lock().iter().find(|(key, _)| *key == url).map(|(_, t)| t.clone()).or_else(|| fetch_text(&url));
+            let Some(text) = text else { continue };
+            if text.contains("#EXT-X-BYTERANGE") || !text.lines().any(|l| l.trim() == "#EXT-X-ENDLIST") {
+                continue;
+            }
+            let targets: Vec<String> = media_at(&text, target_time, 2)
+                .into_iter()
+                .filter_map(|u| playlist_url(&url, &u))
+                .filter(|media| claim(generation, media))
+                .collect();
+            if targets.is_empty() {
+                continue;
+            }
+            prefetched_urls.extend(targets.iter().cloned());
+            std::thread::spawn(move || {
+                for media in targets {
+                    let body = fetch_bytes(&media);
+                    finish(generation, &media, body);
+                }
+            });
+        }
+        if !prefetched_urls.is_empty() {
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_secs(90));
+                let mut o = OPENING.lock();
+                if let Some(o) = o.as_mut().filter(|o| o.generation == generation) {
+                    for u in prefetched_urls {
+                        if let Some(Slot::Ready(b)) = o.slots.get(&u) {
+                            let len = b.0.len();
+                            o.slots.remove(&u);
+                            o.bytes = o.bytes.saturating_sub(len);
+                        } else if matches!(o.slots.get(&u), Some(Slot::Failed)) {
+                            o.slots.remove(&u);
+                        }
+                    }
+                }
+            });
+        }
+    });
+}
+
+/// First `count` media segments from `start` seconds onward (without init/first-segment boilerplate).
+fn media_at(text: &str, start: f64, count: usize) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut at = 0.0;
+    let mut duration = 0.0;
+    for line in text.lines().map(str::trim) {
+        if let Some(d) = line.strip_prefix("#EXTINF:") {
+            duration = d.split(',').next().and_then(|d| d.trim().parse::<f64>().ok()).unwrap_or(0.0);
+        } else if !line.is_empty() && !line.starts_with('#') {
+            let end = at + duration;
+            at = end;
+            if end <= start {
+                continue;
+            }
+            out.push(line.to_owned());
+            if out.len() >= count {
+                break;
+            }
+        }
+    }
+    out
+}
+
 /// The init section and the segments mpv plays first from `start` seconds, in
 /// order. Opening a stream reads its first segment to learn the format, also
 /// when playback then starts further in, so that one is always included.
@@ -1133,7 +1213,7 @@ fn fetch_bytes(url: &str) -> Option<Body> {
 
 #[cfg(test)]
 mod opening_tests {
-    use super::opening_media;
+    use super::{media_at, opening_media};
 
     const PLAYLIST: &str = "#EXTM3U
 #EXT-X-MAP:URI=\"init.mp4\"
@@ -1158,6 +1238,11 @@ s4.ts
     #[test]
     fn resuming_takes_the_first_segment_and_the_ones_at_the_position() {
         assert_eq!(opening_media(PLAYLIST, 12.0), ["init.mp4", "s0.ts", "s2.ts", "s3.ts", "s4.ts"]);
+    }
+
+    #[test]
+    fn media_at_takes_segments_for_seek_target() {
+        assert_eq!(media_at(PLAYLIST, 12.0, 2), ["s2.ts", "s3.ts"]);
     }
 }
 

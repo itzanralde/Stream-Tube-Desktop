@@ -243,7 +243,7 @@ impl Default for Settings {
             proxy: String::new(),
             theater_mode: false,
             theater_full_height: false,
-            pip_always_on_top: false,
+            pip_always_on_top: true,
             auto_pip: false,
             default_quality: 1080,
             codec_pref: "vp9".into(),

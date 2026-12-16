@@ -106,6 +106,7 @@ pub struct Player {
     pub video_size: (f64, f64),
     pub segments: Vec<Segment>,
     skipped: HashSet<String>,
+    sb_prefetched: HashSet<String>,
     pub sb_prompt: Option<Segment>,
     muted_by_sb: bool,
     /// when the ambient colour last changed (see `MpvEvent::Frame`)
@@ -328,6 +329,7 @@ impl Player {
             video_size: (16.0, 9.0),
             segments: Vec::new(),
             skipped: HashSet::new(),
+            sb_prefetched: HashSet::new(),
             sb_prompt: None,
             muted_by_sb: false,
             ambient_at: std::time::Instant::now(),
@@ -539,6 +541,8 @@ impl Player {
             ("input-vo-keyboard".into(), "no".into()),
             ("osc".into(), "no".into()),
             ("cache".into(), "yes".into()),
+            ("cache-pause-initial".into(), "no".into()),
+            ("cache-pause-wait".into(), "1".into()),
             ("demuxer-readahead-secs".into(), "40".into()),
             ("network-timeout".into(), "20".into()),
             ("user-agent".into(), ua.into()),
@@ -732,11 +736,11 @@ impl Player {
                         self.hold_picture = None;
                         self.ambient_tick += 1;
                         // Each change re-renders the whole watch page around the glow: follow
-                        // the picture's colours about once a second, and only clear changes
-                        let ambient_due = self.ambient.is_none() || self.ambient_at.elapsed() >= std::time::Duration::from_millis(900);
+                        // the picture's colours lightly so it doesn't stall slow CPUs
+                        let ambient_due = self.ambient.is_none() || self.ambient_at.elapsed() >= std::time::Duration::from_millis(3500);
                         if ambient_due && self.ambient_tick % 12 == 1 && store::settings_snapshot().ambient_mode {
                             if let Some(c) = average_color(&f.data, f.width, f.height) {
-                                let changed = self.ambient.map(|o| (o.r - c.r).abs() + (o.g - c.g).abs() + (o.b - c.b).abs() > 0.08).unwrap_or(true);
+                                let changed = self.ambient.map(|o| (o.r - c.r).abs() + (o.g - c.g).abs() + (o.b - c.b).abs() > 0.14).unwrap_or(true);
                                 if changed {
                                     self.ambient_at = std::time::Instant::now();
                                     self.ambient = Some(c);
@@ -807,12 +811,16 @@ impl Player {
             }
             MpvEvent::Prop(name, val) => {
                 // While frames are flowing, the frame event already redraws the player;
-                // only redraw for clock/cache updates when no video frames arrive.
-                // A hidden window shows no clock either: a couple of updates a second do.
+                // in native D3D11 GPU mode throttle clock/cache redraws to 4 Hz while keeping
+                // `self.time` / SponsorBlock triggers instant.
                 let quiet = matches!(name, "time-pos" | "demuxer-cache-time" | "demuxer-cache-state")
                     && !self.paused
-                    && ((!self.audio_only && self.frame.is_some()) || self.window_hidden)
-                    && self.last_prop_notify.elapsed() < std::time::Duration::from_millis(500);
+                    && (if self.native_gpu_active && !self.audio_only {
+                        self.last_prop_notify.elapsed() < std::time::Duration::from_millis(250)
+                    } else {
+                        ((!self.audio_only && self.frame.is_some()) || self.window_hidden)
+                            && self.last_prop_notify.elapsed() < std::time::Duration::from_millis(500)
+                    });
                 match (name, val) {
                     ("time-pos", PropValue::Double(t)) => {
                         self.time = t;
@@ -1193,6 +1201,38 @@ impl Player {
             if action == "off" || seg.action == "poi" || seg.action == "full" {
                 continue;
             }
+            if action == "skip"
+                && seg.action != "mute"
+                && seg.end - seg.start >= s.sb_min_duration
+                && !self.skipped.contains(&seg.uuid)
+                && !self.sb_prefetched.contains(&seg.uuid)
+            {
+                let ahead = seg.start - t;
+                if (0.5..=18.0).contains(&ahead) && seg.end > self.cache_time {
+                    self.sb_prefetched.insert(seg.uuid.clone());
+                    if let Some(info) = &self.streams {
+                        if !info.is_live {
+                            if let Some(streams::PlaybackStream::Hls(url)) = streams::playback_stream(
+                                info,
+                                self.quality,
+                                &s.codec_pref,
+                                self.audio_track.as_deref(),
+                                self.audio_only,
+                                self.recovering_picture,
+                            ) {
+                                let audio = streams::hls_audio_choice(info, self.audio_track.as_deref());
+                                super::proxy::prefetch_seek_target(
+                                    url,
+                                    self.quality,
+                                    audio.as_deref(),
+                                    self.recovering_picture,
+                                    seg.end,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
             let inside = t >= seg.start && t < seg.end - 0.3;
             if !inside {
                 continue;
@@ -1208,7 +1248,12 @@ impl Player {
                 "skip" if !self.skipped.contains(&seg.uuid) => {
                     self.skipped.insert(seg.uuid.clone());
                     let back_to = seg.start;
-                    self.seek_to(seg.end);
+                    let is_hls_vod = self.streams.as_ref().is_some_and(|i| i.hls_only && !i.is_live);
+                    if is_hls_vod && seg.end > self.cache_time && seg.end - t >= 6.0 {
+                        self.seek(seg.end, "absolute+keyframes");
+                    } else {
+                        self.seek_to(seg.end);
+                    }
                     let server = s.sponsorblock_server.clone();
                     let uuid = seg.uuid.clone();
                     std::thread::spawn(move || services::sponsor_viewed(&server, &uuid));
@@ -1336,6 +1381,7 @@ impl Player {
         self.ab_b = None;
         self.segments.clear();
         self.skipped.clear();
+        self.sb_prefetched.clear();
         self.sb_prompt = None;
         self.streams = None;
         self.storyboard = None;
@@ -1344,6 +1390,7 @@ impl Player {
         self.annotations = Arc::new(Vec::new());
         self.endscreen = Arc::new(Vec::new());
         self.ambient = None;
+        self.fetch_thumbnail_ambient(cx);
         self.auto_crop = Default::default();
         self.channel_id = video.channel_id.clone();
         self.audio_track = None;
@@ -1399,7 +1446,7 @@ impl Player {
                 if let Some(refresh) = refresh {
                     // Use fresher cross-device progress if it arrives shortly.
                     // A slow history endpoint must not hold up playback.
-                    let limit = cx.background_executor().timer(std::time::Duration::from_millis(1200));
+                    let limit = cx.background_executor().timer(std::time::Duration::from_millis(250));
                     let _ = futures::future::select(refresh, Box::pin(limit)).await;
                 }
             }
@@ -1643,7 +1690,8 @@ impl Player {
         } else if info.hls_only && !info.is_live {
             // The proxy already selects one HLS rendition. Limit how much of its
             // opening segments libavformat reads before it can start or resume.
-            opts.push("demuxer-lavf-analyzeduration=0.8".into());
+            opts.push("demuxer-lavf-probesize=262144".into());
+            opts.push("demuxer-lavf-analyzeduration=0.5".into());
         }
         // Bound network readahead so previously buffered ranges survive a seek,
         // while keeping a steady live buffer and reconnect resilience (#442).
@@ -1768,6 +1816,14 @@ impl Player {
             );
         }
         self.apply_caption_style();
+        if s.ambient_mode {
+            if self.native_gpu_active && self.ambient.is_none() && self.video.is_some() {
+                self.fetch_thumbnail_ambient(cx);
+            }
+        } else if self.ambient.is_some() {
+            self.ambient = None;
+            cx.emit(PlayerEvent::Ambient);
+        }
         if self.video.is_some() {
             if s.audio_only != self.audio_only {
                 self.set_audio_only(s.audio_only, cx);
@@ -1881,6 +1937,9 @@ impl Player {
         if has_streams {
             if self.ensure_mpv(cx).is_some() {
                 self.load_current(Some(time), true, cx);
+                if self.ambient.is_none() {
+                    self.fetch_thumbnail_ambient(cx);
+                }
             }
         } else if let Some(v) = video {
             self.play(v, Some(time), cx);
@@ -1893,12 +1952,14 @@ impl Player {
             store::update_settings(|s| s.default_quality = q);
         }
         self.quality = q;
+        self.sb_prefetched.clear();
         let t = self.time;
         self.load_current(Some(t), true, cx);
     }
 
     pub fn set_audio_track(&mut self, lang: Option<String>, cx: &mut Context<Self>) {
         self.audio_track = lang;
+        self.sb_prefetched.clear();
         let t = self.time;
         self.load_current(Some(t), true, cx);
     }
@@ -2581,9 +2642,7 @@ fn scopeguard<F: FnMut()>(f: F) -> Guard<F> {
     Guard(f)
 }
 
-/// Average colour of a BGRA frame from a sparse sample grid, slightly brightened
-/// so dark scenes still give a visible glow.
-fn average_color(data: &[u8], w: u32, h: u32) -> Option<Rgba> {
+fn average_color_grid(data: &[u8], w: u32, h: u32, bgr: bool) -> Option<Rgba> {
     if w < 4 || h < 4 || data.len() < (w * h * 4) as usize {
         return None;
     }
@@ -2593,14 +2652,50 @@ fn average_color(data: &[u8], w: u32, h: u32) -> Option<Rgba> {
             let x = (w - 1) * gx / 15;
             let y = (h - 1) * gy / 11;
             let i = ((y * w + x) * 4) as usize;
-            b += data[i] as u64;
+            let (c0, c2) = (data[i] as u64, data[i + 2] as u64);
+            r += if bgr { c2 } else { c0 };
             g += data[i + 1] as u64;
-            r += data[i + 2] as u64;
+            b += if bgr { c0 } else { c2 };
             n += 1;
         }
     }
     let f = |v: u64| ((v as f32 / n as f32) / 255.0 * 1.25).min(1.0);
     Some(Rgba { r: f(r), g: f(g), b: f(b), a: 1.0 })
+}
+
+/// Average colour of a BGRA frame from a sparse sample grid, slightly brightened
+/// so dark scenes still give a visible glow.
+fn average_color(data: &[u8], w: u32, h: u32) -> Option<Rgba> {
+    average_color_grid(data, w, h, true)
+}
+
+impl Player {
+    /// Computes static ambient glow once per video from its thumbnail in native GPU mode.
+    fn fetch_thumbnail_ambient(&mut self, cx: &mut Context<Self>) {
+        if !self.native_gpu_active || !store::settings_snapshot().ambient_mode {
+            return;
+        }
+        let Some(url) = self.video.as_ref().map(|v| v.thumbnail.clone()).filter(|u| !u.is_empty()) else {
+            return;
+        };
+        let serial = self.load_serial;
+        cx.spawn(async move |this, cx| {
+            let color = blocking(move || {
+                let bytes = crate::api::http::get_bytes(&url, &[]).ok()?;
+                let rgba = image::load_from_memory(&bytes).ok()?.to_rgba8();
+                average_color_grid(rgba.as_raw(), rgba.width(), rgba.height(), false)
+            })
+            .await;
+            let Some(c) = color else { return };
+            let _ = this.update(cx, |p, cx| {
+                if p.load_serial == serial && store::settings_snapshot().ambient_mode {
+                    p.ambient = Some(c);
+                    cx.emit(PlayerEvent::Ambient);
+                }
+            });
+        })
+        .detach();
+    }
 }
 
 fn strip_orig_suffix(code: &str) -> &str {

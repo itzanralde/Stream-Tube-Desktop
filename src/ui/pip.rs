@@ -31,7 +31,7 @@ pub struct PipView {
 /// across openings and restarts.
 const BOUNDS_KEY: &str = "pip_window";
 const DEFAULT_SIZE: Size<Pixels> = Size { width: px(480.), height: px(270.) };
-const MIN_SIZE: Size<Pixels> = Size { width: px(256.), height: px(144.) };
+const MIN_SIZE: Size<Pixels> = Size { width: px(200.), height: px(112.) };
 
 fn save_bounds(window: &Window, cx: &App) {
     let b = window.bounds();
@@ -172,6 +172,10 @@ fn open_pip(cx: &mut App, take_focus: bool) {
         });
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
+        window.on_window_should_close(cx, |_, _| {
+            crate::player::native_win::reparent_to_main();
+            true
+        });
         cx.new(|cx| {
             // saved a moment after the user stops moving or resizing it (not on every
             // step of a drag), and on close
@@ -198,6 +202,7 @@ fn open_pip(cx: &mut App, take_focus: bool) {
 }
 
 pub fn close(window: &mut Window, cx: &mut App) {
+    crate::player::native_win::reparent_to_main();
     save_bounds(window, cx);
     clear(cx);
     window.remove_window();
@@ -205,6 +210,7 @@ pub fn close(window: &mut Window, cx: &mut App) {
 }
 
 fn clear(cx: &mut App) {
+    crate::player::native_win::reparent_to_main();
     let previous = owner(cx);
     cx.set_global(PipWindow(None));
     cx.set_global(AutoOpened(false));

@@ -54,6 +54,8 @@ pub(crate) struct DirectXRenderer {
     /// In that case we want to discard the first frame that we draw as we got reset in the middle of a frame
     /// meaning we lost all the allocated gpu textures and scene resources.
     skip_draws: bool,
+    hole_quads: Vec<usize>,
+    quad_scratch: Vec<Quad>,
 }
 
 /// Direct3D objects
@@ -86,6 +88,7 @@ struct DirectXResources {
 struct DirectXRenderPipelines {
     shadow_pipeline: PipelineState<Shadow>,
     quad_pipeline: PipelineState<Quad>,
+    quad_hole_blend_state: ID3D11BlendState,
     path_rasterization_pipeline: PipelineState<PathRasterizationSprite>,
     path_sprite_pipeline: PipelineState<PathSprite>,
     underline_pipeline: PipelineState<Underline>,
@@ -194,6 +197,8 @@ impl DirectXRenderer {
             width: 1,
             height: 1,
             skip_draws: false,
+            hole_quads: Vec::new(),
+            quad_scratch: Vec::new(),
         })
     }
 
@@ -324,6 +329,8 @@ impl DirectXRenderer {
         self.pipelines = pipelines;
         self.direct_composition = direct_composition;
         self.skip_draws = true;
+        self.hole_quads.clear();
+        self.quad_scratch.clear();
         Ok(())
     }
 
@@ -537,12 +544,31 @@ impl DirectXRenderer {
             )?;
         }
 
+        self.hole_quads.clear();
         if !scene.quads.is_empty() {
-            self.pipelines.quad_pipeline.update_buffer(
-                &devices.device,
-                &devices.device_context,
-                &scene.quads,
-            )?;
+            for (idx, q) in scene.quads.iter().enumerate() {
+                if q.background.is_hole_punch() {
+                    self.hole_quads.push(idx);
+                }
+            }
+            if self.hole_quads.is_empty() {
+                self.pipelines.quad_pipeline.update_buffer(
+                    &devices.device,
+                    &devices.device_context,
+                    &scene.quads,
+                )?;
+            } else {
+                self.quad_scratch.clear();
+                self.quad_scratch.extend_from_slice(&scene.quads);
+                for &idx in &self.hole_quads {
+                    self.quad_scratch[idx].background.as_hole_mask();
+                }
+                self.pipelines.quad_pipeline.update_buffer(
+                    &devices.device,
+                    &devices.device_context,
+                    &self.quad_scratch,
+                )?;
+            }
         }
 
         if !scene.underlines.is_empty() {
@@ -601,15 +627,53 @@ impl DirectXRenderer {
             return Ok(());
         }
         let devices = self.devices.as_ref().context("devices missing")?;
-        self.pipelines.quad_pipeline.draw_range(
-            &devices.device_context,
-            self.globals
-                .batch_params_buffer
-                .as_ref()
-                .context("batch params buffer missing")?,
-            start as u32,
-            len as u32,
-        )
+        let batch_params = self
+            .globals
+            .batch_params_buffer
+            .as_ref()
+            .context("batch params buffer missing")?;
+        if self.hole_quads.is_empty() {
+            return self.pipelines.quad_pipeline.draw_range(
+                &devices.device_context,
+                batch_params,
+                start as u32,
+                len as u32,
+            );
+        }
+        let end = start + len;
+        let mut cursor = start;
+        let mut pos = self.hole_quads.partition_point(|&i| i < start);
+        while let Some(&h) = self.hole_quads.get(pos) {
+            if h >= end {
+                break;
+            }
+            if h > cursor {
+                self.pipelines.quad_pipeline.draw_range(
+                    &devices.device_context,
+                    batch_params,
+                    cursor as u32,
+                    (h - cursor) as u32,
+                )?;
+            }
+            self.pipelines.quad_pipeline.draw_range_with_blend(
+                &devices.device_context,
+                batch_params,
+                h as u32,
+                1,
+                &self.pipelines.quad_hole_blend_state,
+            )?;
+            cursor = h + 1;
+            pos += 1;
+        }
+        if cursor < end {
+            self.pipelines.quad_pipeline.draw_range(
+                &devices.device_context,
+                batch_params,
+                cursor as u32,
+                (end - cursor) as u32,
+            )?;
+        }
+        Ok(())
     }
 
     fn draw_paths_to_intermediate(&mut self, paths: &[Path<ScaledPixels>]) -> Result<()> {
@@ -955,6 +1019,7 @@ impl DirectXRenderPipelines {
             64,
             create_blend_state(device)?,
         )?;
+        let quad_hole_blend_state = create_blend_state_for_hole_punch(device)?;
         let path_rasterization_pipeline = PipelineState::new(
             device,
             "path_rasterization_pipeline",
@@ -1001,6 +1066,7 @@ impl DirectXRenderPipelines {
         Ok(Self {
             shadow_pipeline,
             quad_pipeline,
+            quad_hole_blend_state,
             path_rasterization_pipeline,
             path_sprite_pipeline,
             underline_pipeline,
@@ -1014,7 +1080,7 @@ impl DirectXRenderPipelines {
 impl DirectComposition {
     pub fn new(dxgi_device: &IDXGIDevice, hwnd: HWND) -> Result<Self> {
         let comp_device = get_comp_device(dxgi_device)?;
-        let comp_target = unsafe { comp_device.CreateTargetForHwnd(hwnd, false) }?;
+        let comp_target = unsafe { comp_device.CreateTargetForHwnd(hwnd, true) }?;
         let comp_visual = unsafe { comp_device.CreateVisual() }?;
 
         Ok(Self {
@@ -1213,6 +1279,23 @@ impl<T> PipelineState<T> {
         first_instance: u32,
         instance_count: u32,
     ) -> Result<()> {
+        self.draw_range_with_blend(
+            device_context,
+            batch_params_buffer,
+            first_instance,
+            instance_count,
+            &self.blend_state,
+        )
+    }
+
+    fn draw_range_with_blend(
+        &self,
+        device_context: &ID3D11DeviceContext,
+        batch_params_buffer: &ID3D11Buffer,
+        first_instance: u32,
+        instance_count: u32,
+        blend_state: &ID3D11BlendState,
+    ) -> Result<()> {
         anyhow::ensure!(
             first_instance as usize + instance_count as usize <= self.buffer_size,
             "DirectX instance range exceeds the {} buffer",
@@ -1225,7 +1308,7 @@ impl<T> PipelineState<T> {
             D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP,
             &self.vertex,
             &self.fragment,
-            &self.blend_state,
+            blend_state,
         );
         unsafe {
             device_context.DrawInstanced(4, instance_count, 0, 0);
@@ -1510,6 +1593,24 @@ fn create_blend_state(device: &ID3D11Device) -> Result<ID3D11BlendState> {
 }
 
 #[inline]
+fn create_blend_state_for_hole_punch(device: &ID3D11Device) -> Result<ID3D11BlendState> {
+    let mut desc = D3D11_BLEND_DESC::default();
+    desc.RenderTarget[0].BlendEnable = true.into();
+    desc.RenderTarget[0].BlendOp = D3D11_BLEND_OP_ADD;
+    desc.RenderTarget[0].BlendOpAlpha = D3D11_BLEND_OP_ADD;
+    desc.RenderTarget[0].SrcBlend = D3D11_BLEND_ZERO;
+    desc.RenderTarget[0].DestBlend = D3D11_BLEND_INV_SRC_ALPHA;
+    desc.RenderTarget[0].SrcBlendAlpha = D3D11_BLEND_ZERO;
+    desc.RenderTarget[0].DestBlendAlpha = D3D11_BLEND_INV_SRC_ALPHA;
+    desc.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL.0 as u8;
+    unsafe {
+        let mut state = None;
+        device.CreateBlendState(&desc, Some(&mut state))?;
+        Ok(state.unwrap())
+    }
+}
+
+#[inline]
 fn create_blend_state_for_subpixel_rendering(device: &ID3D11Device) -> Result<ID3D11BlendState> {
     let mut desc = D3D11_BLEND_DESC::default();
     desc.RenderTarget[0].BlendEnable = true.into();
@@ -1517,11 +1618,9 @@ fn create_blend_state_for_subpixel_rendering(device: &ID3D11Device) -> Result<ID
     desc.RenderTarget[0].BlendOpAlpha = D3D11_BLEND_OP_ADD;
     desc.RenderTarget[0].SrcBlend = D3D11_BLEND_SRC1_COLOR;
     desc.RenderTarget[0].DestBlend = D3D11_BLEND_INV_SRC1_COLOR;
-    // It does not make sense to draw transparent subpixel-rendered text, since it cannot be meaningfully alpha-blended onto anything else.
     desc.RenderTarget[0].SrcBlendAlpha = D3D11_BLEND_ONE;
-    desc.RenderTarget[0].DestBlendAlpha = D3D11_BLEND_ZERO;
-    desc.RenderTarget[0].RenderTargetWriteMask =
-        D3D11_COLOR_WRITE_ENABLE_ALL.0 as u8 & !D3D11_COLOR_WRITE_ENABLE_ALPHA.0 as u8;
+    desc.RenderTarget[0].DestBlendAlpha = D3D11_BLEND_INV_SRC_ALPHA;
+    desc.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL.0 as u8;
 
     unsafe {
         let mut state = None;
