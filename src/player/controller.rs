@@ -111,6 +111,8 @@ pub struct Player {
     muted_by_sb: bool,
     /// when the ambient colour last changed (see `MpvEvent::Frame`)
     ambient_at: std::time::Instant,
+    /// periodic sampler for reactive ambient glow in native D3D11 composition mode
+    ambient_task: Option<Task<()>>,
     pub caption: Option<usize>,
     pub queue: Vec<VideoItem>,
     pub queue_pos: Option<usize>,
@@ -333,6 +335,7 @@ impl Player {
             sb_prompt: None,
             muted_by_sb: false,
             ambient_at: std::time::Instant::now(),
+            ambient_task: None,
             caption: None,
             queue: Vec::new(),
             queue_pos: None,
@@ -510,13 +513,15 @@ impl Player {
     pub(crate) fn release_tab_engine(&mut self, cx: &mut Context<Self>) {
         self.stop(cx);
         self.engine_generation += 1;
+        self.ambient_task = None;
         self.mpv = None;
         self.native_gpu_active = false;
-        super::native_win::hide();
+        super::native_win::clear();
     }
 
     fn ensure_mpv(&mut self, cx: &mut Context<Self>) -> Option<Arc<Mpv>> {
         if let Some(m) = &self.mpv {
+            self.native_gpu_active = m.is_native_wid();
             return Some(m.clone());
         }
         let s = store::settings_snapshot();
@@ -571,18 +576,16 @@ impl Player {
         }
 
         let t_init = std::time::Instant::now();
-        let native_hwnd = if cfg!(windows) && s.gpu_mpv_player {
-            super::native_win::ensure_child_hwnd()
-        } else {
-            None
-        };
+        let use_native_dcomp = cfg!(windows) && s.gpu_mpv_player;
         let mut used_native = false;
-        let created = if let Some(hwnd) = native_hwnd {
+        let created = if use_native_dcomp {
             let mut gpu_opts = common.clone();
             gpu_opts.extend([
                 ("vo".into(), "gpu".into()),
-                ("gpu-api".into(), "d3d11".into()),
-                ("wid".into(), hwnd.to_string()),
+                ("gpu-context".into(), "d3d11".into()),
+                ("d3d11-output-mode".into(), "composition".into()),
+                ("d3d11-composition-size".into(), "640x360".into()),
+                ("force-window".into(), "yes".into()),
                 ("hwdec".into(), if s.hwdec { "auto-safe" } else { "no" }.into()),
                 ("profile".into(), "fast".into()),
                 ("scale".into(), "bilinear".into()),
@@ -599,13 +602,36 @@ impl Player {
             match Mpv::new_wid(&gpu_refs, move |ev| {
                 let _ = tx_wid.unbounded_send(ev);
             }) {
-                Ok(m) => {
+                Ok(m) if m.display_swapchain() != 0 => {
                     used_native = true;
                     Ok(m)
                 }
+                Ok(m) => {
+                    drop(m);
+                    eprintln!("[mpv] native D3D11 composition swapchain unavailable, falling back to sw");
+                    super::native_win::clear();
+                    let mut sw_opts = common;
+                    sw_opts.extend([
+                        ("vo".into(), "libmpv".into()),
+                        ("hwdec".into(), if s.hwdec { "auto-copy" } else { "no" }.into()),
+                        ("demuxer-max-bytes".into(), "48MiB".into()),
+                        ("demuxer-max-back-bytes".into(), BACK_CACHE_SIZE.into()),
+                        ("zimg-fast".into(), "yes".into()),
+                        ("zimg-scaler".into(), "bilinear".into()),
+                        ("zimg-dither".into(), "no".into()),
+                        ("zimg-threads".into(), "auto".into()),
+                        ("sws-scaler".into(), "fast-bilinear".into()),
+                        ("sws-allow-zimg".into(), "no".into()),
+                        ("sws-fast".into(), "yes".into()),
+                    ]);
+                    let sw_refs: Vec<(&str, &str)> = sw_opts.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect();
+                    Mpv::new(&sw_refs, move |ev| {
+                        let _ = tx.unbounded_send(ev);
+                    })
+                }
                 Err(e) => {
-                    eprintln!("[mpv] native D3D11 init failed, falling back to sw: {e}");
-                    super::native_win::hide();
+                    eprintln!("[mpv] native D3D11 composition init failed, falling back to sw: {e}");
+                    super::native_win::clear();
                     let mut sw_opts = common;
                     sw_opts.extend([
                         ("vo".into(), "libmpv".into()),
@@ -735,12 +761,12 @@ impl Player {
                         }
                         self.hold_picture = None;
                         self.ambient_tick += 1;
-                        // Each change re-renders the whole watch page around the glow: follow
-                        // the picture's colours lightly so it doesn't stall slow CPUs
-                        let ambient_due = self.ambient.is_none() || self.ambient_at.elapsed() >= std::time::Duration::from_millis(3500);
+                        // Follow the picture's colours about once a second; the isolated
+                        // AmbientGlow entity avoids relayouting the page around it.
+                        let ambient_due = self.ambient.is_none() || self.ambient_at.elapsed() >= std::time::Duration::from_millis(1000);
                         if ambient_due && self.ambient_tick % 12 == 1 && store::settings_snapshot().ambient_mode {
                             if let Some(c) = average_color(&f.data, f.width, f.height) {
-                                let changed = self.ambient.map(|o| (o.r - c.r).abs() + (o.g - c.g).abs() + (o.b - c.b).abs() > 0.14).unwrap_or(true);
+                                let changed = self.ambient.map(|o| (o.r - c.r).abs() + (o.g - c.g).abs() + (o.b - c.b).abs() > 0.06).unwrap_or(true);
                                 if changed {
                                     self.ambient_at = std::time::Instant::now();
                                     self.ambient = Some(c);
@@ -770,6 +796,12 @@ impl Player {
             MpvEvent::FileLoaded => {
                 // one read per file: the property event keeps it current afterwards
                 self.fps = self.mpv.as_ref().and_then(|m| m.get_f64("container-fps")).unwrap_or(0.0);
+                if self.native_gpu_active {
+                    if let Some(m) = &self.mpv {
+                        m.refresh_swapchain();
+                    }
+                    self.sync_ambient_sampler(cx);
+                }
                 if self.video.as_ref().is_some_and(|v| v.is_short) {
                     self.cache_time = 0.0;
                 }
@@ -782,6 +814,12 @@ impl Player {
             MpvEvent::PlaybackRestart => {
                 self.frame_progress = None;
                 self.stale_recovery_tried = false;
+                if self.native_gpu_active {
+                    if let Some(m) = &self.mpv {
+                        m.refresh_swapchain();
+                    }
+                    self.sync_ambient_sampler(cx);
+                }
                 if !self.loading && !self.buffering && self.error.is_none() && self.streams.is_some() {
                     if let Some((action, started)) = self.playback_timing.take() {
                         eprintln!("[player] {action} to playback restart: {} ms", started.elapsed().as_millis());
@@ -891,9 +929,10 @@ impl Player {
                 }
             }
             MpvEvent::Shutdown => {
+                self.ambient_task = None;
                 self.mpv = None;
                 self.native_gpu_active = false;
-                super::native_win::hide();
+                super::native_win::clear();
             }
         }
         if tracked {
@@ -1391,6 +1430,7 @@ impl Player {
         self.endscreen = Arc::new(Vec::new());
         self.ambient = None;
         self.fetch_thumbnail_ambient(cx);
+        self.sync_ambient_sampler(cx);
         self.auto_crop = Default::default();
         self.channel_id = video.channel_id.clone();
         self.audio_track = None;
@@ -1713,6 +1753,7 @@ impl Player {
             opts.push(mpv_media_title_option(&v.title));
         }
         mpv.set("vid", if self.audio_only || !self.video_visible() { "no" } else { "auto" });
+        self.apply_aspect_mode();
         self.loading = true;
         // mpv 0.38 added an index argument; older libmpv (Ubuntu 22.04's 0.34) takes options third
         let joined = opts.join(",");
@@ -1816,6 +1857,7 @@ impl Player {
             );
         }
         self.apply_caption_style();
+        self.apply_aspect_mode();
         if s.ambient_mode {
             if self.native_gpu_active && self.ambient.is_none() && self.video.is_some() {
                 self.fetch_thumbnail_ambient(cx);
@@ -1824,6 +1866,7 @@ impl Player {
             self.ambient = None;
             cx.emit(PlayerEvent::Ambient);
         }
+        self.sync_ambient_sampler(cx);
         if self.video.is_some() {
             if s.audio_only != self.audio_only {
                 self.set_audio_only(s.audio_only, cx);
@@ -1925,9 +1968,10 @@ impl Player {
         let video = self.video.clone();
         let has_streams = self.streams.is_some();
         self.engine_generation += 1;
+        self.ambient_task = None;
         self.mpv = None;
         self.native_gpu_active = false;
-        super::native_win::hide();
+        super::native_win::clear();
         if let Some(old) = self.frame.take() {
             cx.drop_image(old, None);
         }
@@ -1940,6 +1984,7 @@ impl Player {
                 if self.ambient.is_none() {
                     self.fetch_thumbnail_ambient(cx);
                 }
+                self.sync_ambient_sampler(cx);
             }
         } else if let Some(v) = video {
             self.play(v, Some(time), cx);
@@ -2584,7 +2629,7 @@ impl Player {
         if let Some(m) = &self.mpv {
             let _ = m.command(&["stop"]);
         }
-        self.native_gpu_active = false;
+        self.ambient_task = None;
         super::native_win::hide();
         self.ab_a = None;
         self.ab_b = None;
@@ -2670,7 +2715,97 @@ fn average_color(data: &[u8], w: u32, h: u32) -> Option<Rgba> {
 }
 
 impl Player {
-    /// Computes static ambient glow once per video from its thumbnail in native GPU mode.
+    fn apply_aspect_mode(&self) {
+        if !self.native_gpu_active {
+            return;
+        }
+        let Some(mpv) = &self.mpv else { return };
+        let mode = store::settings_snapshot().aspect_mode;
+        let panscan = if mode == "fill" { "1.0" } else { "0.0" };
+        let ratio = match mode.as_str() {
+            "16:9" | "4:3" | "21:9" | "16:10" | "1:1" => mode.as_str(),
+            _ => "-1",
+        };
+        mpv.set("panscan", panscan);
+        mpv.set("video-aspect-override", ratio);
+    }
+
+    /// Starts or stops the ~1 Hz reactive ambient color sampler for native D3D11 composition mode.
+    fn sync_ambient_sampler(&mut self, cx: &mut Context<Self>) {
+        if !self.native_gpu_active
+            || !store::settings_snapshot().ambient_mode
+            || self.video.is_none()
+            || self.audio_only
+        {
+            self.ambient_task = None;
+            return;
+        }
+        if self.ambient_task.is_some() {
+            return;
+        }
+        self.ambient_task = Some(cx.spawn(async move |this, cx| {
+            let mut first = true;
+            loop {
+                let wait_ms = if first { 400 } else { 1000 };
+                first = false;
+                cx.background_executor().timer(std::time::Duration::from_millis(wait_ms)).await;
+                let step = this.update(cx, |p, _| {
+                    if !store::settings_snapshot().ambient_mode
+                        || !p.native_gpu_active
+                        || p.video.is_none()
+                        || p.audio_only
+                    {
+                        p.ambient_task = None;
+                        return Err(());
+                    }
+                    if p.loading
+                        || p.error.is_some()
+                        || !p.video_visible()
+                        || (p.paused && p.ambient.is_some())
+                    {
+                        return Ok(None);
+                    }
+                    Ok(p.mpv.clone().map(|m| (m, p.load_serial)))
+                });
+                let sample_target = match step {
+                    Ok(Ok(Some(pair))) => pair,
+                    Ok(Ok(None)) => continue,
+                    _ => break,
+                };
+                let (mpv, serial) = sample_target;
+                let color = blocking(move || mpv.sample_video_color()).await;
+                let Some((r, g, b)) = color else { continue };
+                let keep = this.update(cx, |p, cx| {
+                    if !store::settings_snapshot().ambient_mode
+                        || !p.native_gpu_active
+                        || p.video.is_none()
+                        || p.audio_only
+                    {
+                        p.ambient_task = None;
+                        return false;
+                    }
+                    if p.load_serial == serial {
+                        let c = Rgba { r, g, b, a: 1.0 };
+                        let changed = p
+                            .ambient
+                            .map(|o| (o.r - c.r).abs() + (o.g - c.g).abs() + (o.b - c.b).abs() > 0.06)
+                            .unwrap_or(true);
+                        if changed {
+                            p.ambient_at = std::time::Instant::now();
+                            p.ambient = Some(c);
+                            cx.emit(PlayerEvent::Ambient);
+                        }
+                    }
+                    true
+                });
+                if !matches!(keep, Ok(true)) {
+                    break;
+                }
+            }
+        }));
+    }
+
+    /// Computes initial ambient glow from the video's thumbnail until live frame samples arrive.
     fn fetch_thumbnail_ambient(&mut self, cx: &mut Context<Self>) {
         if !self.native_gpu_active || !store::settings_snapshot().ambient_mode {
             return;

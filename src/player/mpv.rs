@@ -8,7 +8,7 @@ use std::error::Error;
 use std::ffi::{CStr, CString, c_char, c_int, c_ulong, c_void};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 type mpv_handle = c_void;
 type mpv_render_context = c_void;
@@ -47,6 +47,13 @@ const MPV_FORMAT_DOUBLE: c_int = 5;
 const MPV_FORMAT_NODE: c_int = 6;
 const MPV_FORMAT_NODE_ARRAY: c_int = 7;
 const MPV_FORMAT_NODE_MAP: c_int = 8;
+const MPV_FORMAT_BYTE_ARRAY: c_int = 9;
+
+#[repr(C)]
+struct ByteArray {
+    data: *mut c_void,
+    size: usize,
+}
 
 #[repr(C)]
 struct Node {
@@ -59,6 +66,8 @@ union NodeValue {
     number: f64,
     integer: i64,
     list: *const NodeList,
+    string: *const c_char,
+    ba: *const ByteArray,
 }
 
 #[repr(C)]
@@ -86,6 +95,32 @@ impl Node {
             let name = unsafe { CStr::from_ptr(*list.keys.add(i)) };
             (name.to_bytes() == key).then_some(value)
         })
+    }
+
+    fn int_field(&self, key: &[u8]) -> Option<i64> {
+        let n = unsafe { self.field(key)? };
+        (n.format == MPV_FORMAT_INT64).then(|| unsafe { n.value.integer })
+    }
+
+    fn str_field(&self, key: &[u8]) -> Option<String> {
+        let n = unsafe { self.field(key)? };
+        if n.format != MPV_FORMAT_STRING {
+            return None;
+        }
+        let p = unsafe { n.value.string };
+        (!p.is_null()).then(|| unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned())
+    }
+
+    unsafe fn byte_array_field(&self, key: &[u8]) -> Option<&[u8]> {
+        let n = unsafe { self.field(key)? };
+        if n.format != MPV_FORMAT_BYTE_ARRAY {
+            return None;
+        }
+        let ba = unsafe { n.value.ba.as_ref()? };
+        if ba.data.is_null() || ba.size == 0 {
+            return None;
+        }
+        Some(unsafe { std::slice::from_raw_parts(ba.data as *const u8, ba.size) })
     }
 
     fn number(&self) -> Option<f64> {
@@ -142,6 +177,8 @@ struct Fns {
     get_property: unsafe extern "C" fn(*mut mpv_handle, *const c_char, c_int, *mut c_void) -> c_int,
     command: unsafe extern "C" fn(*mut mpv_handle, *mut *const c_char) -> c_int,
     command_async: unsafe extern "C" fn(*mut mpv_handle, u64, *mut *const c_char) -> c_int,
+    command_node: unsafe extern "C" fn(*mut mpv_handle, *mut Node, *mut Node) -> c_int,
+    free_node_contents: unsafe extern "C" fn(*mut Node),
     observe_property: unsafe extern "C" fn(*mut mpv_handle, u64, *const c_char, c_int) -> c_int,
     wait_event: unsafe extern "C" fn(*mut mpv_handle, f64) -> *mut mpv_event,
     free: unsafe extern "C" fn(*mut c_void),
@@ -255,6 +292,8 @@ fn open_library(candidates: impl IntoIterator<Item = PathBuf>) -> Result<(Librar
                         get_property: sym!("mpv_get_property"),
                         command: sym!("mpv_command"),
                         command_async: sym!("mpv_command_async"),
+                        command_node: sym!("mpv_command_node"),
+                        free_node_contents: sym!("mpv_free_node_contents"),
                         observe_property: sym!("mpv_observe_property"),
                         wait_event: sym!("mpv_wait_event"),
                         free: sym!("mpv_free"),
@@ -489,6 +528,8 @@ pub struct Mpv {
     render: Arc<RenderShared>,
     threads: Mutex<Vec<std::thread::JoinHandle<()>>>,
     native_wid: bool,
+    swapchain_ptr: AtomicUsize,
+    comp_size: Mutex<(i32, i32)>,
 }
 
 unsafe extern "C" fn on_render_update(ctx: *mut c_void) {
@@ -573,6 +614,8 @@ impl Mpv {
                 render: render.clone(),
                 threads: Mutex::new(Vec::new()),
                 native_wid,
+                swapchain_ptr: AtomicUsize::new(0),
+                comp_size: Mutex::new((640, 360)),
             });
 
             // event thread
@@ -734,8 +777,106 @@ impl Mpv {
                 })?;
                 mpv.threads.lock().push(t2);
             }
+            if native_wid {
+                for _ in 0..6 {
+                    if let Some(sc) = mpv.get_i64("display-swapchain").filter(|&v| v > 0) {
+                        mpv.swapchain_ptr.store(sc as usize, Ordering::Relaxed);
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(25));
+                }
+            }
             Ok(mpv)
         }
+    }
+
+    pub fn display_swapchain(&self) -> usize {
+        if !self.native_wid {
+            return 0;
+        }
+        let cached = self.swapchain_ptr.load(Ordering::Relaxed);
+        if cached != 0 {
+            return cached;
+        }
+        self.refresh_swapchain()
+    }
+
+    pub fn refresh_swapchain(&self) -> usize {
+        if !self.native_wid {
+            return 0;
+        }
+        let sc = self.get_i64("display-swapchain").filter(|&v| v > 0).map_or(0, |v| v as usize);
+        if sc != 0 {
+            self.swapchain_ptr.store(sc, Ordering::Relaxed);
+        }
+        sc
+    }
+
+    pub fn set_composition_size(&self, w: i32, h: i32) {
+        if !self.native_wid || w < 16 || h < 16 {
+            return;
+        }
+        let w = w.clamp(16, 4096);
+        let h = h.clamp(16, 2304);
+        let mut guard = self.comp_size.lock();
+        if *guard != (w, h) {
+            *guard = (w, h);
+            drop(guard);
+            self.set("d3d11-composition-size", &format!("{w}x{h}"));
+        }
+    }
+
+    /// Samples a sparse 12x16 grid from mpv's current video frame via `screenshot-raw`
+    /// for low-overhead reactive ambient lighting in native GPU composition mode.
+    pub fn sample_video_color(&self) -> Option<(f32, f32, f32)> {
+        let (_, f) = lib().ok()?;
+        let cmd = CString::new("screenshot-raw").ok()?;
+        let arg = CString::new("video").ok()?;
+        let mut items = [
+            Node { value: NodeValue { string: cmd.as_ptr() }, format: MPV_FORMAT_STRING },
+            Node { value: NodeValue { string: arg.as_ptr() }, format: MPV_FORMAT_STRING },
+        ];
+        let list = NodeList { num: 2, values: items.as_mut_ptr(), keys: std::ptr::null_mut() };
+        let mut args = Node { value: NodeValue { list: &list }, format: MPV_FORMAT_NODE_ARRAY };
+        let mut res = Node { value: NodeValue { integer: 0 }, format: 0 };
+        let rc = unsafe { (f.command_node)(self.h.0, &mut args, &mut res) };
+        if rc < 0 {
+            return None;
+        }
+        struct Guard {
+            node: Node,
+            free_fn: unsafe extern "C" fn(*mut Node),
+        }
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                unsafe { (self.free_fn)(&mut self.node) };
+            }
+        }
+        let guard = Guard { node: res, free_fn: f.free_node_contents };
+        let n = &guard.node;
+        let w = n.int_field(b"w")? as usize;
+        let h = n.int_field(b"h")? as usize;
+        let stride = n.int_field(b"stride")? as usize;
+        let bgr = n.str_field(b"format").map(|s| s.starts_with("bgr")).unwrap_or(true);
+        let data = unsafe { n.byte_array_field(b"data")? };
+        if w < 4 || h < 4 || stride < w * 4 || data.len() < stride * h {
+            return None;
+        }
+        let (mut r, mut g, mut b, mut count) = (0u64, 0u64, 0u64, 0u64);
+        for gy in 0..12usize {
+            for gx in 0..16usize {
+                let x = (w - 1) * gx / 15;
+                let y = (h - 1) * gy / 11;
+                let i = y * stride + x * 4;
+                let (c0, c2) = (data[i] as u64, data[i + 2] as u64);
+                r += if bgr { c2 } else { c0 };
+                g += data[i + 1] as u64;
+                b += if bgr { c0 } else { c2 };
+                count += 1;
+            }
+        }
+        let scale = |v: u64| ((v as f32 / count as f32) / 255.0 * 1.25).min(1.0);
+        Some((scale(r), scale(g), scale(b)))
     }
 
     /// Sets the size frames are rendered at (physical pixels).
@@ -833,6 +974,14 @@ impl Mpv {
         (rc >= 0).then_some(v)
     }
 
+    pub fn get_i64(&self, name: &str) -> Option<i64> {
+        let (_, f) = lib().ok()?;
+        let n = CString::new(name).ok()?;
+        let mut v: i64 = 0;
+        let rc = unsafe { (f.get_property)(self.h.0, n.as_ptr(), MPV_FORMAT_INT64, &mut v as *mut i64 as *mut c_void) };
+        (rc >= 0).then_some(v)
+    }
+
     pub fn get_string(&self, name: &str) -> Option<String> {
         let (_, f) = lib().ok()?;
         let n = CString::new(name).ok()?;
@@ -853,6 +1002,9 @@ impl Mpv {
 
 impl Drop for Mpv {
     fn drop(&mut self) {
+        if self.native_wid {
+            crate::player::native_win::clear();
+        }
         self.render.stop.store(true, Ordering::Relaxed);
         {
             let mut w = self.render.wake.lock();

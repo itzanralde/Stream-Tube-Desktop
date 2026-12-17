@@ -16,7 +16,7 @@ use windows::{
             Dxgi::{Common::*, *},
         },
     },
-    core::{HSTRING, Interface},
+    core::{HSTRING, IUnknown, Interface},
 };
 
 use crate::directx_renderer::shader_resources::{RawShaderBytes, ShaderModule, ShaderTarget};
@@ -121,7 +121,11 @@ impl Drop for Annotation<'_> {
 struct DirectComposition {
     comp_device: IDCompositionDevice,
     comp_target: IDCompositionTarget,
-    comp_visual: IDCompositionVisual,
+    root_visual: IDCompositionVisual,
+    video_visual: IDCompositionVisual,
+    video_clip: IDCompositionRectangleClip,
+    ui_visual: IDCompositionVisual,
+    last_video: gpui::dcomp_video::VideoOverlayState,
 }
 
 impl DirectXRendererDevices {
@@ -248,6 +252,9 @@ impl DirectXRenderer {
 
     #[inline]
     fn present(&mut self) -> Result<()> {
+        if let Some(dcomp) = &mut self.direct_composition {
+            let _ = dcomp.sync_video(self.hwnd);
+        }
         let result = unsafe {
             self.resources
                 .as_ref()
@@ -1080,22 +1087,80 @@ impl DirectXRenderPipelines {
 impl DirectComposition {
     pub fn new(dxgi_device: &IDXGIDevice, hwnd: HWND) -> Result<Self> {
         let comp_device = get_comp_device(dxgi_device)?;
-        let comp_target = unsafe { comp_device.CreateTargetForHwnd(hwnd, true) }?;
-        let comp_visual = unsafe { comp_device.CreateVisual() }?;
+        let comp_target = unsafe { comp_device.CreateTargetForHwnd(hwnd, false) }?;
+        let root_visual = unsafe { comp_device.CreateVisual() }?;
+        let video_visual = unsafe { comp_device.CreateVisual() }?;
+        let video_clip = unsafe { comp_device.CreateRectangleClip() }?;
+        let ui_visual = unsafe { comp_device.CreateVisual() }?;
+
+        unsafe {
+            root_visual.AddVisual(&video_visual, false, None)?;
+            root_visual.AddVisual(&ui_visual, true, &video_visual)?;
+            comp_target.SetRoot(&root_visual)?;
+        }
 
         Ok(Self {
             comp_device,
             comp_target,
-            comp_visual,
+            root_visual,
+            video_visual,
+            video_clip,
+            ui_visual,
+            last_video: gpui::dcomp_video::VideoOverlayState::default(),
         })
     }
 
     pub fn set_swap_chain(&self, swap_chain: &IDXGISwapChain1) -> Result<()> {
         unsafe {
-            self.comp_visual.SetContent(swap_chain)?;
-            self.comp_target.SetRoot(&self.comp_visual)?;
+            self.ui_visual.SetContent(swap_chain)?;
             self.comp_device.Commit()?;
         }
+        Ok(())
+    }
+
+    pub fn sync_video(&mut self, hwnd: HWND) -> Result<()> {
+        let desired = gpui::dcomp_video::get();
+        let active = if desired.visible
+            && desired.swapchain_ptr != 0
+            && desired.target_hwnd == hwnd.0 as isize
+        {
+            desired
+        } else {
+            gpui::dcomp_video::VideoOverlayState::default()
+        };
+        if active == self.last_video {
+            return Ok(());
+        }
+        unsafe {
+            if active.visible && active.swapchain_ptr != 0 {
+                if active.swapchain_ptr != self.last_video.swapchain_ptr || !self.last_video.visible {
+                    let raw = active.swapchain_ptr as *mut std::ffi::c_void;
+                    if let Some(sc) = <IUnknown as Interface>::from_raw_borrowed(&raw) {
+                        self.video_visual.SetContent(sc)?;
+                    }
+                }
+                self.video_visual.SetOffsetX2(active.x)?;
+                self.video_visual.SetOffsetY2(active.y)?;
+                let (l, t, r, b) = if let Some((cx0, cy0, cx1, cy1)) = active.clip {
+                    let l = (cx0 - active.x).clamp(0.0, active.w);
+                    let t = (cy0 - active.y).clamp(0.0, active.h);
+                    let r = (cx1 - active.x).clamp(l, active.w);
+                    let b = (cy1 - active.y).clamp(t, active.h);
+                    (l, t, r, b)
+                } else {
+                    (0.0, 0.0, active.w, active.h)
+                };
+                self.video_clip.SetLeft2(l)?;
+                self.video_clip.SetTop2(t)?;
+                self.video_clip.SetRight2(r)?;
+                self.video_clip.SetBottom2(b)?;
+                self.video_visual.SetClip(&self.video_clip)?;
+            } else {
+                self.video_visual.SetContent(None)?;
+            }
+            self.comp_device.Commit()?;
+        }
+        self.last_video = active;
         Ok(())
     }
 }

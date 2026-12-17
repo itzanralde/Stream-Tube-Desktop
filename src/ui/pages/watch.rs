@@ -40,9 +40,57 @@ pub(crate) struct CommentDraft {
     pub(crate) sending: bool,
 }
 
+/// Isolated reactive ambient backlight layer around the player.
+/// Subscribing only here prevents `WatchPage` (comments, related feed, queue)
+/// from re-laying out when ambient colours shift every second.
+struct AmbientGlow {
+    _sub: Subscription,
+}
+
+impl AmbientGlow {
+    fn new(cx: &mut Context<Self>) -> Self {
+        let pl = player(cx);
+        let _sub = cx.subscribe(&pl, |_, _, ev: &PlayerEvent, cx| {
+            if matches!(ev, PlayerEvent::Ambient) {
+                cx.notify();
+            }
+        });
+        Self { _sub }
+    }
+}
+
+impl Render for AmbientGlow {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let settings = store::settings_snapshot();
+        let glow = settings
+            .ambient_mode
+            .then(|| player(cx).read(cx).ambient)
+            .flatten()
+            .map(|c| {
+                let mut h: Hsla = c.into();
+                h.a = if pal(cx).dark { 0.55 } else { 0.35 };
+                h
+            });
+        div()
+            .absolute()
+            .inset_0()
+            .rounded_xl()
+            .when_some(glow, |d, color| {
+                d.shadow(vec![BoxShadow {
+                    color,
+                    offset: point(px(0.), px(0.)),
+                    blur_radius: px(64.),
+                    spread_radius: px(12.),
+                    inset: false,
+                }])
+            })
+    }
+}
+
 pub struct WatchPage {
     id: String,
     player: Entity<Player>,
+    ambient_glow: Entity<AmbientGlow>,
     playlist_id: Option<String>,
     info: Load<WatchInfo>,
     votes: Option<Votes>,
@@ -142,14 +190,6 @@ impl WatchPage {
                         cx.notify();
                     }
                 }
-                // Re-rendering the page lays out every comment, queue row and related
-                // video again, so only do it when the glow is actually shown (#307, #332)
-                PlayerEvent::Ambient => {
-                    let s = store::settings_snapshot();
-                    if s.ambient_mode && !s.theater_mode && !cx.global::<UiState>().fullscreen && !crate::ui::music::on(cx) {
-                        cx.notify();
-                    }
-                }
                 _ => {}
             }
         });
@@ -188,9 +228,11 @@ impl WatchPage {
                 (scroll, None)
             }
         };
+        let ambient_glow = cx.new(AmbientGlow::new);
         let mut s = Self {
             id,
             player: pl,
+            ambient_glow,
             playlist_id,
             info: Load::Loading,
             votes: None,
@@ -2225,26 +2267,19 @@ impl Render for WatchPage {
             .children(chat_panel)
             .children(queue_panel)
             .children(related);
-        // ambient mode: a soft glow in the picture's colours around the player
-        let glow = (!theater && settings.ambient_mode)
-            .then(|| crate::player::controller::player(cx).read(cx).ambient)
-            .flatten()
-            .map(|c| {
-                let mut h: Hsla = c.into();
-                h.a = if pal(cx).dark { 0.55 } else { 0.35 };
-                h
-            });
+        let player_inner = div()
+            .size_full()
+            .when(theater, |d| d.bg(black()))
+            .when(!theater, |d| d.rounded_xl().overflow_hidden())
+            .child(crate::ui::slot::player_slot(cx));
         let player_box = div()
+            .relative()
             .w(if theater { vp.width } else { primary_w })
             .h(player_h)
             .flex_none()
-            .when(theater, |d| d.bg(black()))
-            .when(!theater, |d| d.rounded_xl().overflow_hidden())
             .when(full_height, |d| d.w_full().h_full())
-            .when_some(glow, |d, color| {
-                d.shadow(vec![BoxShadow { color, offset: point(px(0.), px(0.)), blur_radius: px(64.), spread_radius: px(12.), inset: false }])
-            })
-            .child(crate::ui::slot::player_slot(cx));
+            .when(!theater, |d| d.child(self.ambient_glow.clone()))
+            .child(player_inner);
 
         let body = if theater {
             return page_scroll("watch-scroll", &self.scroll)

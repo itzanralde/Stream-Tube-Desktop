@@ -173,7 +173,7 @@ fn open_pip(cx: &mut App, take_focus: bool) {
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
         window.on_window_should_close(cx, |_, _| {
-            crate::player::native_win::reparent_to_main();
+            crate::player::native_win::hide();
             true
         });
         cx.new(|cx| {
@@ -202,7 +202,7 @@ fn open_pip(cx: &mut App, take_focus: bool) {
 }
 
 pub fn close(window: &mut Window, cx: &mut App) {
-    crate::player::native_win::reparent_to_main();
+    crate::player::native_win::hide();
     save_bounds(window, cx);
     clear(cx);
     window.remove_window();
@@ -210,7 +210,7 @@ pub fn close(window: &mut Window, cx: &mut App) {
 }
 
 fn clear(cx: &mut App) {
-    crate::player::native_win::reparent_to_main();
+    crate::player::native_win::hide();
     let previous = owner(cx);
     cx.set_global(PipWindow(None));
     cx.set_global(AutoOpened(false));

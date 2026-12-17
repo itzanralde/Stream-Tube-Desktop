@@ -1346,15 +1346,6 @@ impl Render for Shell {
         if (f32::from(window.rem_size()) - f32::from(rem)).abs() > 0.01 {
             window.set_rem_size(rem);
         }
-        #[cfg(windows)]
-        {
-            use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-            if let Ok(h) = HasWindowHandle::window_handle(window) {
-                if let RawWindowHandle::Win32(w) = h.as_raw() {
-                    crate::player::native_win::set_parent_hwnd(w.hwnd.get());
-                }
-            }
-        }
         let a = self.app.read(cx);
         let music = super::music::state(cx);
         // music mode's "Now playing" shows the cover art unless the video is asked

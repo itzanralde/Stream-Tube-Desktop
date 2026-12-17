@@ -538,6 +538,7 @@ mod seek_zone_tests {
 /// Saves the aspect mode (a value of `aspect::MODES`) and redraws every player with it.
 pub fn set_aspect_mode(value: &str, cx: &mut App) {
     store::update_settings(|s| s.aspect_mode = value.to_string());
+    super::controller::apply_settings(cx);
     cx.refresh_windows();
 }
 
@@ -973,7 +974,12 @@ impl Render for PlayerView {
                 cx.listener(|this, _: &MouseUpEvent, _, cx| this.finish_drag(cx)),
             );
 
-        let show_native_video = native_gpu && !loading && !audio_only && error.is_none() && short_cover.is_none();
+        let swapchain_ptr = if native_gpu {
+            mpv.as_ref().map_or(0, |m| m.display_swapchain())
+        } else {
+            0
+        };
+        let show_native_video = native_gpu && swapchain_ptr != 0 && !loading && !audio_only && error.is_none() && short_cover.is_none();
         let page_clip = (!mini && !self.pip)
             .then(|| cx.try_global::<crate::ui::slot::PageClip>().and_then(|c| c.0.get()))
             .flatten();
@@ -1003,18 +1009,21 @@ impl Render for PlayerView {
                     move |bounds, _, _| {
                         if native_gpu {
                             if show_native_video {
-                                let x = (f32::from(bounds.origin.x) * scale).round() as i32;
-                                let y = (f32::from(bounds.origin.y) * scale).round() as i32;
-                                let w = (f32::from(bounds.size.width) * scale).round() as i32;
-                                let h = (f32::from(bounds.size.height) * scale).round() as i32;
+                                let x = f32::from(bounds.origin.x) * scale;
+                                let y = f32::from(bounds.origin.y) * scale;
+                                let w = f32::from(bounds.size.width) * scale;
+                                let h = f32::from(bounds.size.height) * scale;
+                                if let Some(m) = &mpv {
+                                    m.set_composition_size(w.round() as i32, h.round() as i32);
+                                }
                                 let clip = page_clip.map(|c| {
-                                    let cx0 = (f32::from(c.origin.x) * scale).round() as i32;
-                                    let cy0 = (f32::from(c.origin.y) * scale).round() as i32;
-                                    let cx1 = ((f32::from(c.origin.x) + f32::from(c.size.width)) * scale).round() as i32;
-                                    let cy1 = ((f32::from(c.origin.y) + f32::from(c.size.height)) * scale).round() as i32;
+                                    let cx0 = f32::from(c.origin.x) * scale;
+                                    let cy0 = f32::from(c.origin.y) * scale;
+                                    let cx1 = (f32::from(c.origin.x) + f32::from(c.size.width)) * scale;
+                                    let cy1 = (f32::from(c.origin.y) + f32::from(c.size.height)) * scale;
                                     (cx0, cy0, cx1, cy1)
                                 });
-                                super::native_win::update_rect_for(window_hwnd, x, y, w, h, clip);
+                                super::native_win::update_composition(swapchain_ptr, window_hwnd, x, y, w, h, clip);
                             } else {
                                 super::native_win::hide();
                             }
