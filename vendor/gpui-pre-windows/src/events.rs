@@ -97,6 +97,7 @@ impl WindowsWindowInner {
             WM_CREATE => self.handle_create_msg(handle),
             WM_MOVE => self.handle_move_msg(handle, lparam),
             WM_SIZE => self.handle_size_msg(wparam, lparam),
+            WM_SIZING => self.handle_sizing_msg(wparam, lparam),
             WM_GETMINMAXINFO => self.handle_get_min_max_info_msg(lparam),
             WM_ENTERSIZEMOVE | WM_ENTERMENULOOP => self.handle_size_move_loop(handle),
             WM_EXITSIZEMOVE | WM_EXITMENULOOP => self.handle_size_move_loop_exit(handle),
@@ -252,6 +253,52 @@ impl WindowsWindowInner {
 
         self.handle_size_change(new_size, scale_factor, should_resize_renderer);
         Some(0)
+    }
+
+    fn handle_sizing_msg(&self, wparam: WPARAM, lparam: LPARAM) -> Option<isize> {
+        if !self.is_popup || !self.is_resizable || self.state.is_maximized() {
+            return None;
+        }
+        const ASPECT: f32 = 16.0 / 9.0;
+        let scale = self.state.scale_factor.get();
+        let min_w = (200.0 * scale).round() as i32;
+        let min_h = (112.0 * scale).round() as i32;
+        let rect = unsafe { &mut *(lparam.0 as *mut RECT) };
+        let w = (rect.right - rect.left).max(min_w);
+        let h = (rect.bottom - rect.top).max(min_h);
+        let prop_w = ((h as f32) * ASPECT).round().max(min_w as f32) as i32;
+        let prop_h = ((w as f32) / ASPECT).round().max(min_h as f32) as i32;
+
+        // Pick dominant axis for corners so any corner drag scales smoothly in 16:9.
+        let corner_w = if ((w as f32) / ASPECT) >= (h as f32) { w } else { prop_w };
+        let corner_h = ((corner_w as f32) / ASPECT).round().max(min_h as f32) as i32;
+
+        match wparam.0 as u32 {
+            1 /* WMSZ_LEFT */ | 2 /* WMSZ_RIGHT */ => {
+                rect.bottom = rect.top + prop_h;
+            }
+            3 /* WMSZ_TOP */ | 6 /* WMSZ_BOTTOM */ => {
+                rect.right = rect.left + prop_w;
+            }
+            4 /* WMSZ_TOPLEFT */ => {
+                rect.left = rect.right - corner_w;
+                rect.top = rect.bottom - corner_h;
+            }
+            5 /* WMSZ_TOPRIGHT */ => {
+                rect.right = rect.left + corner_w;
+                rect.top = rect.bottom - corner_h;
+            }
+            7 /* WMSZ_BOTTOMLEFT */ => {
+                rect.left = rect.right - corner_w;
+                rect.bottom = rect.top + corner_h;
+            }
+            8 /* WMSZ_BOTTOMRIGHT */ => {
+                rect.right = rect.left + corner_w;
+                rect.bottom = rect.top + corner_h;
+            }
+            _ => return None,
+        }
+        Some(1)
     }
 
     fn handle_size_change(
@@ -858,6 +905,9 @@ impl WindowsWindowInner {
         if !self.hide_title_bar || self.state.is_fullscreen() || wparam.0 == 0 {
             return None;
         }
+        if self.is_popup {
+            return Some(0);
+        }
 
         unsafe {
             let params = lparam.0 as *mut NCCALCSIZE_PARAMS;
@@ -1066,6 +1116,50 @@ impl WindowsWindowInner {
         } else {
             None
         };
+
+        if self.is_popup && self.is_resizable && !self.state.is_maximized() {
+            let mut cursor_point = POINT {
+                x: lparam.signed_loword().into(),
+                y: lparam.signed_hiword().into(),
+            };
+            unsafe { ScreenToClient(handle, &mut cursor_point).ok().log_err() };
+            let mut client_rect = RECT::default();
+            if unsafe { GetClientRect(handle, &mut client_rect) }.is_ok() {
+                let w = client_rect.right - client_rect.left;
+                let h = client_rect.bottom - client_rect.top;
+                let scale = self.state.scale_factor.get();
+                let edge = (8.0 * scale).round() as i32;
+                let corner = (16.0 * scale).round() as i32;
+                let tr_corner = (8.0 * scale).round() as i32;
+                let x = cursor_point.x;
+                let y = cursor_point.y;
+                if x < corner && y < corner {
+                    return Some(HTTOPLEFT as _);
+                }
+                if x >= w - tr_corner && y < tr_corner {
+                    return Some(HTTOPRIGHT as _);
+                }
+                if x < corner && y >= h - corner {
+                    return Some(HTBOTTOMLEFT as _);
+                }
+                if x >= w - corner && y >= h - corner {
+                    return Some(HTBOTTOMRIGHT as _);
+                }
+                if x < edge {
+                    return Some(HTLEFT as _);
+                }
+                if x >= w - edge {
+                    return Some(HTRIGHT as _);
+                }
+                if y < edge {
+                    return Some(HTTOP as _);
+                }
+                if y >= h - edge {
+                    return Some(HTBOTTOM as _);
+                }
+            }
+            return drag_area;
+        }
 
         if !self.hide_title_bar {
             // If the OS draws the title bar, we don't need to handle hit test messages.

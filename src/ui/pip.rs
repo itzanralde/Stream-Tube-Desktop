@@ -194,12 +194,53 @@ fn open_pip(cx: &mut App, take_focus: bool) {
             let _ = h.update(cx, |_, window, cx| {
                 crate::idle_inhibit::set_pip_window(cx, Some(window));
             });
+            set_pip_priority(true);
             active.update(cx, |p, cx| p.set_in_pip(true, cx));
         }
         Err(e) => toast(cx, crate::ui::friendly_error(&e.to_string())),
     }
     cx.refresh_windows();
 }
+
+#[cfg(windows)]
+fn set_pip_priority(active: bool) {
+    #[repr(C)]
+    struct PowerThrottlingState {
+        version: u32,
+        control_mask: u32,
+        state_mask: u32,
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentProcess() -> isize;
+        fn SetPriorityClass(process: isize, priority_class: u32) -> i32;
+        fn SetProcessInformation(process: isize, info_class: u32, info: *mut PowerThrottlingState, size: u32) -> i32;
+    }
+    const ABOVE_NORMAL_PRIORITY_CLASS: u32 = 0x0000_8000;
+    const NORMAL_PRIORITY_CLASS: u32 = 0x0000_0020;
+    const PROCESS_POWER_THROTTLING: u32 = 4;
+    const EXECUTION_SPEED: u32 = 1;
+
+    // SAFETY: valid process handle and POD struct with exact Windows SDK layout
+    unsafe {
+        let proc = GetCurrentProcess();
+        SetPriorityClass(proc, if active { ABOVE_NORMAL_PRIORITY_CLASS } else { NORMAL_PRIORITY_CLASS });
+        let mut state = PowerThrottlingState {
+            version: 1,
+            control_mask: if active { EXECUTION_SPEED } else { 0 },
+            state_mask: 0,
+        };
+        SetProcessInformation(
+            proc,
+            PROCESS_POWER_THROTTLING,
+            &mut state,
+            std::mem::size_of::<PowerThrottlingState>() as u32,
+        );
+    }
+}
+
+#[cfg(not(windows))]
+fn set_pip_priority(_active: bool) {}
 
 pub fn close(window: &mut Window, cx: &mut App) {
     crate::player::native_win::hide();
@@ -210,6 +251,7 @@ pub fn close(window: &mut Window, cx: &mut App) {
 }
 
 fn clear(cx: &mut App) {
+    set_pip_priority(false);
     crate::player::native_win::hide();
     let previous = owner(cx);
     cx.set_global(PipWindow(None));
