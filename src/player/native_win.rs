@@ -11,7 +11,7 @@ pub fn update_composition(
     h: f32,
     clip: Option<(f32, f32, f32, f32)>,
 ) {
-    gpui::dcomp_video::update(swapchain_ptr, parent_hwnd, x, y, w, h, clip);
+    gpui_kit::dcomp_video::update(swapchain_ptr, parent_hwnd, x, y, w, h, clip);
 }
 
 #[cfg(not(windows))]
@@ -28,7 +28,7 @@ pub fn update_composition(
 
 #[cfg(windows)]
 pub fn hide() {
-    gpui::dcomp_video::hide();
+    gpui_kit::dcomp_video::hide();
 }
 
 #[cfg(not(windows))]
@@ -36,7 +36,7 @@ pub fn hide() {}
 
 #[cfg(windows)]
 pub fn clear() {
-    gpui::dcomp_video::clear();
+    gpui_kit::dcomp_video::clear();
 }
 
 #[cfg(not(windows))]

@@ -2720,10 +2720,11 @@ impl Player {
             return;
         }
         let Some(mpv) = &self.mpv else { return };
-        let mode = store::settings_snapshot().aspect_mode;
+        let settings = store::settings_snapshot();
+        let mode = settings.aspect_mode.as_str();
         let panscan = if mode == "fill" { "1.0" } else { "0.0" };
-        let ratio = match mode.as_str() {
-            "16:9" | "4:3" | "21:9" | "16:10" | "1:1" => mode.as_str(),
+        let ratio = match mode {
+            "16:9" | "4:3" | "21:9" | "16:10" | "1:1" => mode,
             _ => "-1",
         };
         mpv.set("panscan", panscan);
