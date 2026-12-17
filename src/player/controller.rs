@@ -76,6 +76,9 @@ pub struct Player {
     pub streams: Option<Arc<StreamInfo>>,
     pub loading: bool,
     pub playback_ready: bool,
+    /// True once at least one frame of the current video has rendered, so
+    /// mid-playback rebuffering/seeking keeps the last frame visible instead of black.
+    pub has_first_frame: bool,
     pub error: Option<String>,
     pub quality: u32,
     pub audio_only: bool,
@@ -307,6 +310,7 @@ impl Player {
             streams: None,
             loading: false,
             playback_ready: false,
+            has_first_frame: false,
             error: None,
             quality: s.default_quality,
             audio_only: s.audio_only,
@@ -520,6 +524,7 @@ impl Player {
         self.ambient_task = None;
         self.mpv = None;
         self.native_gpu_active = false;
+        self.has_first_frame = false;
         super::native_win::clear();
     }
 
@@ -551,8 +556,8 @@ impl Player {
             ("osc".into(), "no".into()),
             ("cache".into(), "yes".into()),
             ("cache-pause-initial".into(), "no".into()),
-            ("cache-pause-wait".into(), "1".into()),
-            ("demuxer-readahead-secs".into(), "40".into()),
+            ("cache-pause-wait".into(), "3".into()),
+            ("demuxer-readahead-secs".into(), "90".into()),
             ("network-timeout".into(), "20".into()),
             ("user-agent".into(), ua.into()),
             ("volume".into(), vol),
@@ -610,8 +615,8 @@ impl Player {
                 ("vd-lavc-threads".into(), "2".into()),
                 ("framedrop".into(), "decoder+vo".into()),
                 ("audio-buffer".into(), "0.2".into()),
-                ("demuxer-max-bytes".into(), "64MiB".into()),
-                ("demuxer-max-back-bytes".into(), "16MiB".into()),
+                ("demuxer-max-bytes".into(), "128MiB".into()),
+                ("demuxer-max-back-bytes".into(), "32MiB".into()),
             ]);
             let gpu_refs: Vec<(&str, &str)> = gpu_opts.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect();
             let tx_wid = tx.clone();
@@ -844,6 +849,7 @@ impl Player {
                     if let Some((action, started)) = self.playback_timing.take() {
                         eprintln!("[player] {action} to playback restart: {} ms", started.elapsed().as_millis());
                     }
+                    self.has_first_frame = true;
                     self.set_playback_ready(true, cx);
                 }
                 self.seeking = false;
@@ -885,6 +891,7 @@ impl Player {
                     ("time-pos", PropValue::Double(t)) => {
                         self.time = t;
                         if t > 0. && self.error.is_none() && !self.loading && !self.buffering && !self.paused && !self.playback_ready {
+                            self.has_first_frame = true;
                             self.set_playback_ready(true, cx);
                         }
                         if !self.recover_stalled_picture(cx) {
@@ -1417,6 +1424,7 @@ impl Player {
         self.playback_timing = std::env::var_os("STREAMTUBE_PLAYBACK_TIMING").map(|_| ("open", Instant::now()));
         self.keyboard_feedback = None;
         self.preloaded_until = 0.0;
+        self.has_first_frame = false;
         self.set_playback_ready(false, cx);
         self.save_progress(true);
         self.finish_playback_history();
@@ -1690,6 +1698,7 @@ impl Player {
         self.preloaded_until = 0.0;
         self.frame_progress = None;
         self.fps = 0.0;
+        self.has_first_frame = false;
         self.set_playback_ready(false, cx);
         let (Some(mpv), Some(info)) = (self.mpv.clone(), self.streams.clone()) else { return };
         if let Some(("open", started)) = self.playback_timing {
@@ -1765,7 +1774,7 @@ impl Player {
             opts.push("cache-secs=30".into());
             opts.push("demuxer-lavf-o=reconnect=1,reconnect_streamed=1,reconnect_on_network_error=1,reconnect_delay_max=5".into());
         } else {
-            opts.push("cache-secs=40".into());
+            opts.push("cache-secs=90".into());
         }
         if let Some(t) = start.filter(|t| *t > 0.0) {
             opts.push(format!("start={t}"));
@@ -1997,6 +2006,7 @@ impl Player {
         self.ambient_task = None;
         self.mpv = None;
         self.native_gpu_active = false;
+        self.has_first_frame = false;
         super::native_win::clear();
         if let Some(old) = self.frame.take() {
             cx.drop_image(old, None);
@@ -2648,6 +2658,7 @@ impl Player {
         self.playback_timing = None;
         self.keyboard_feedback = None;
         self.preloaded_until = 0.0;
+        self.has_first_frame = false;
         self.set_playback_ready(false, cx);
         self.save_progress(true);
         self.finish_playback_history();

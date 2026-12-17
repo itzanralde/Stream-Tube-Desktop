@@ -872,7 +872,7 @@ impl Render for PlayerView {
         } else {
             0
         };
-        let show_native_video = native_gpu && swapchain_ptr != 0 && pl.playback_ready && !loading && !audio_only && error.is_none() && short_cover.is_none();
+        let show_native_video = native_gpu && swapchain_ptr != 0 && pl.has_first_frame && !pl.loading && !audio_only && error.is_none() && short_cover.is_none();
 
         let mut root = div()
             .id(if mini { "player-mini" } else { "player-main" })

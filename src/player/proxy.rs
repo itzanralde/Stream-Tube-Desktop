@@ -436,6 +436,8 @@ pub(super) fn select_master(text: &str, max_height: u32, audio_name: Option<&str
 /// URI is another playlist or media is decided by the tag it belongs to.
 fn rewrite_playlist(p: &Proxy, base: &str, text: &str, max_height: u32) -> String {
     let fragmented_mp4 = text.lines().any(|line| line.trim_start().starts_with("#EXT-X-MAP:"));
+    let is_media = text.contains("#EXTINF:") && !text.contains("#EXT-X-BYTERANGE");
+    let mut seg_urls: Vec<String> = Vec::new();
     let local = |u: &str, playlist: bool| -> String {
         let Some(url) = playlist_url(base, u) else {
             return format!("{}/invalid", p.base());
@@ -484,6 +486,11 @@ fn rewrite_playlist(p: &Proxy, base: &str, text: &str, max_height: u32) -> Strin
                 skip_next_uri = false;
                 continue;
             }
+            if is_media && !next_is_playlist {
+                if let Some(u) = playlist_url(base, t) {
+                    seg_urls.push(u);
+                }
+            }
             out.push_str(&local(t, next_is_playlist));
             next_is_playlist = false;
             out.push('\n');
@@ -504,6 +511,9 @@ fn rewrite_playlist(p: &Proxy, base: &str, text: &str, max_height: u32) -> Strin
         }
         out.push_str(t);
         out.push('\n');
+    }
+    if is_media && seg_urls.len() >= 2 {
+        remember_segment_chain(seg_urls);
     }
     out
 }
@@ -566,6 +576,7 @@ fn serve_playlist(conn: &mut TcpStream, p: &Proxy, url: &str, max_height: u32, a
 /// Plain pass-through (HLS segments): forwards the request and streams the reply.
 fn serve_pass(conn: &mut TcpStream, url: &str, range: Option<(u64, Option<u64>)>, head_only: bool) -> std::io::Result<()> {
     if matches!(range, None | Some((0, None))) && !head_only {
+        prefetch_following(url);
         if let Some((body, mime)) = take_opening(url) {
             write!(conn, "HTTP/1.1 200 OK
 Content-Type: {mime}
@@ -714,11 +725,11 @@ pub(crate) fn agent(url: &str) -> ureq::Agent {
     AGENT.get_with(&settings, family, |builder| {
         builder
             .http_status_as_error(false)
-            .timeout_connect(Some(std::time::Duration::from_secs(3)))
-            .timeout_recv_response(Some(std::time::Duration::from_secs(8)))
+            .timeout_connect(Some(std::time::Duration::from_secs(5)))
+            .timeout_recv_response(Some(std::time::Duration::from_secs(12)))
             // Idle/read timeout, not a total-body budget: a slow but healthy
             // segment can take minutes as long as bytes keep arriving.
-            .timeout_per_read(Some(std::time::Duration::from_secs(10)))
+            .timeout_per_read(Some(std::time::Duration::from_secs(15)))
     })
 }
 
@@ -944,13 +955,82 @@ struct Opening {
     /// bumps with every new video so late downloads of the previous one are dropped
     generation: u64,
     slots: HashMap<String, Slot>,
+    order: VecDeque<String>,
     bytes: usize,
 }
 
 static OPENING: Mutex<Option<Opening>> = Mutex::new(None);
 static OPENING_READY: parking_lot::Condvar = parking_lot::Condvar::new();
+static SEGMENT_CHAINS: Mutex<VecDeque<Vec<String>>> = Mutex::new(VecDeque::new());
 const OPENING_SEGMENTS: usize = 3;
-const OPENING_LIMIT: usize = 32 << 20;
+const OPENING_LIMIT: usize = 48 << 20;
+const OPENING_MAX_SLOTS: usize = 16;
+const OPENING_MAX_PENDING: usize = 6;
+
+fn remember_segment_chain(chain: Vec<String>) {
+    let mut chains = SEGMENT_CHAINS.lock();
+    if chains.iter().any(|c| c.first() == chain.first() && c.len() == chain.len()) {
+        return;
+    }
+    while chains.len() >= 4 {
+        chains.pop_front();
+    }
+    chains.push_back(chain);
+}
+
+fn evict_for_space(o: &mut Opening, needed: usize) {
+    let mut keep_pending = VecDeque::new();
+    while (o.bytes + needed > OPENING_LIMIT || o.slots.len() > OPENING_MAX_SLOTS) && !o.order.is_empty() {
+        let Some(key) = o.order.pop_front() else { break };
+        match o.slots.get(&key) {
+            Some(Slot::Pending) => keep_pending.push_back(key),
+            Some(Slot::Ready(_)) => {
+                if let Some(Slot::Ready(b)) = o.slots.remove(&key) {
+                    o.bytes = o.bytes.saturating_sub(b.0.len());
+                }
+            }
+            Some(Slot::Failed) => {
+                o.slots.remove(&key);
+            }
+            None => {}
+        }
+    }
+    while let Some(k) = keep_pending.pop_back() {
+        o.order.push_front(k);
+    }
+}
+
+fn prefetch_following(url: &str) {
+    let next_urls: Vec<String> = {
+        let chains = SEGMENT_CHAINS.lock();
+        let mut found = Vec::new();
+        for chain in chains.iter().rev() {
+            if let Some(idx) = chain.iter().position(|u| u == url) {
+                for next in chain.iter().skip(idx + 1).take(2) {
+                    found.push(next.clone());
+                }
+                break;
+            }
+        }
+        found
+    };
+    if next_urls.is_empty() {
+        return;
+    }
+    let generation = {
+        let mut o = OPENING.lock();
+        o.get_or_insert_with(Opening::default).generation
+    };
+    for next_url in next_urls {
+        if !claim(generation, &next_url) {
+            continue;
+        }
+        std::thread::spawn(move || {
+            let body = fetch_bytes(&next_url);
+            finish(generation, &next_url, body);
+        });
+    }
+}
 
 /// Starts fetching what mpv will ask for first when it opens `master_url`.
 pub(super) fn prefetch_opening(master_url: &str, max_height: u32, audio: Option<&str>, prefer_avc: bool, start: f64) {
@@ -959,19 +1039,11 @@ pub(super) fn prefetch_opening(master_url: &str, max_height: u32, audio: Option<
         let o = o.get_or_insert_with(Opening::default);
         o.generation += 1;
         o.slots.clear();
+        o.order.clear();
         o.bytes = 0;
         o.generation
     };
     OPENING_READY.notify_all();
-    // copies mpv never asked for (it seeked away, or the video was left) don't stay in memory
-    std::thread::spawn(move || {
-        std::thread::sleep(std::time::Duration::from_secs(60));
-        let mut o = OPENING.lock();
-        if let Some(o) = o.as_mut().filter(|o| o.generation == generation) {
-            o.slots.retain(|_, slot| matches!(slot, Slot::Pending));
-            o.bytes = 0;
-        }
-    });
     let master_url = master_url.to_owned();
     let audio = audio.map(str::to_owned);
     std::thread::spawn(move || {
@@ -1136,10 +1208,19 @@ fn rendition_uris(selected: &str) -> Vec<String> {
 
 fn claim(generation: u64, url: &str) -> bool {
     let mut o = OPENING.lock();
-    let Some(o) = o.as_mut().filter(|o| o.generation == generation && o.bytes < OPENING_LIMIT) else { return false };
+    let Some(o) = o.as_mut().filter(|o| o.generation == generation) else { return false };
     if o.slots.contains_key(url) {
         return false;
     }
+    let pending = o.slots.values().filter(|s| matches!(s, Slot::Pending)).count();
+    if pending >= OPENING_MAX_PENDING {
+        return false;
+    }
+    evict_for_space(o, 0);
+    if o.bytes >= OPENING_LIMIT {
+        return false;
+    }
+    o.order.push_back(url.to_owned());
     o.slots.insert(url.to_owned(), Slot::Pending);
     true
 }
@@ -1148,11 +1229,16 @@ fn finish(generation: u64, url: &str, body: Option<Body>) {
     let mut o = OPENING.lock();
     if let Some(o) = o.as_mut().filter(|o| o.generation == generation) {
         let slot = match body {
-            Some(b) if o.bytes + b.0.len() <= OPENING_LIMIT => {
-                o.bytes += b.0.len();
-                Slot::Ready(b)
+            Some(b) => {
+                evict_for_space(o, b.0.len());
+                if o.bytes + b.0.len() <= OPENING_LIMIT {
+                    o.bytes += b.0.len();
+                    Slot::Ready(b)
+                } else {
+                    Slot::Failed
+                }
             }
-            _ => Slot::Failed,
+            None => Slot::Failed,
         };
         o.slots.insert(url.to_owned(), slot);
     }
@@ -1169,7 +1255,10 @@ fn take_opening(url: &str) -> Option<Body> {
         let state = o.as_mut()?;
         match state.slots.get(url)? {
             Slot::Pending => {}
-            Slot::Failed => return None,
+            Slot::Failed => {
+                state.slots.remove(url);
+                return None;
+            }
             Slot::Ready(_) => {
                 let Some(Slot::Ready(body)) = state.slots.remove(url) else { return None };
                 state.bytes = state.bytes.saturating_sub(body.0.len());
