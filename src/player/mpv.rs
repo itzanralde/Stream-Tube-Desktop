@@ -778,7 +778,7 @@ impl Mpv {
                 mpv.threads.lock().push(t2);
             }
             if native_wid {
-                for _ in 0..6 {
+                for _ in 0..20 {
                     if let Some(sc) = mpv.get_i64("display-swapchain").filter(|&v| v > 0) {
                         mpv.swapchain_ptr.store(sc as usize, Ordering::Relaxed);
                         break;

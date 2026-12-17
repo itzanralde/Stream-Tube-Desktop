@@ -114,6 +114,8 @@ fn main() {
     unsafe {
         std::env::set_var("no_proxy", "127.0.0.1,localhost,::1");
         std::env::set_var("NO_PROXY", "127.0.0.1,localhost,::1");
+        #[cfg(windows)]
+        std::env::remove_var("GPUI_DISABLE_DIRECT_COMPOSITION");
     }
     perf::init();
     // one running app: a second launch (e.g. a clicked streamtube: link) hands over and

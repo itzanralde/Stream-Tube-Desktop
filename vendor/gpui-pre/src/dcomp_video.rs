@@ -2,6 +2,19 @@
 //! (e.g., libmpv `d3d11-output-mode=composition`) strictly beneath GPUI's UI visual.
 
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+static RENDERER_READY: AtomicBool = AtomicBool::new(false);
+
+/// Marks whether DirectComposition initialized cleanly for GPUI rendering.
+pub fn set_renderer_ready(ready: bool) {
+    RENDERER_READY.store(ready, Ordering::Release);
+}
+
+/// Returns true when DirectComposition is active and capable of hosting video swapchains.
+pub fn is_renderer_ready() -> bool {
+    RENDERER_READY.load(Ordering::Acquire)
+}
 
 /// Desired placement and visibility of the underlying D3D11 composition video swapchain.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]

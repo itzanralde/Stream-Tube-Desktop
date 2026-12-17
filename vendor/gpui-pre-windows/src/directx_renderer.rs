@@ -253,7 +253,9 @@ impl DirectXRenderer {
     #[inline]
     fn present(&mut self) -> Result<()> {
         if let Some(dcomp) = &mut self.direct_composition {
-            let _ = dcomp.sync_video(self.hwnd);
+            if let Err(e) = dcomp.sync_video(self.hwnd) {
+                log::warn!("dcomp sync_video failed: {e:?}");
+            }
         }
         let result = unsafe {
             self.resources
@@ -1098,6 +1100,7 @@ impl DirectComposition {
             root_visual.AddVisual(&ui_visual, true, &video_visual)?;
             comp_target.SetRoot(&root_visual)?;
         }
+        gpui::dcomp_video::set_renderer_ready(true);
 
         Ok(Self {
             comp_device,

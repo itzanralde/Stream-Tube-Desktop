@@ -42,35 +42,118 @@ pub(crate) struct CommentDraft {
 
 /// Isolated reactive ambient backlight layer around the player.
 /// Subscribing only here prevents `WatchPage` (comments, related feed, queue)
-/// from re-laying out when ambient colours shift every second.
+/// from re-laying out when ambient colours shift, and smoothly interpolates
+/// RGB + fade alpha over time (~850 ms eased transitions).
 struct AmbientGlow {
+    current: Option<gpui_kit::Rgba>,
+    target: Option<gpui_kit::Rgba>,
+    anim: Option<Task<()>>,
     _sub: Subscription,
 }
 
 impl AmbientGlow {
     fn new(cx: &mut Context<Self>) -> Self {
         let pl = player(cx);
-        let _sub = cx.subscribe(&pl, |_, _, ev: &PlayerEvent, cx| {
+        let _sub = cx.subscribe(&pl, |this: &mut Self, _, ev: &PlayerEvent, cx| {
             if matches!(ev, PlayerEvent::Ambient) {
-                cx.notify();
+                this.animate_to(Self::desired_color(cx), cx);
             }
         });
-        Self { _sub }
+        let mut glow = Self {
+            current: None,
+            target: None,
+            anim: None,
+            _sub,
+        };
+        let initial = Self::desired_color(cx);
+        if initial.is_some() {
+            glow.animate_to(initial, cx);
+        }
+        glow
+    }
+
+    fn desired_color(cx: &App) -> Option<gpui_kit::Rgba> {
+        store::settings_snapshot()
+            .ambient_mode
+            .then(|| player(cx).read(cx).ambient)
+            .flatten()
+            .map(|c| gpui_kit::Rgba { r: c.r, g: c.g, b: c.b, a: 1.0 })
+    }
+
+    fn same_color(a: Option<gpui_kit::Rgba>, b: Option<gpui_kit::Rgba>) -> bool {
+        match (a, b) {
+            (None, None) => true,
+            (Some(x), Some(y)) => {
+                (x.r - y.r).abs() < 0.002
+                    && (x.g - y.g).abs() < 0.002
+                    && (x.b - y.b).abs() < 0.002
+                    && (x.a - y.a).abs() < 0.002
+            }
+            _ => false,
+        }
+    }
+
+    fn animate_to(&mut self, next: Option<gpui_kit::Rgba>, cx: &mut Context<Self>) {
+        if Self::same_color(self.target, next) {
+            return;
+        }
+        self.target = next;
+        let (from, to) = match (self.current, next) {
+            (Some(cur), Some(dst)) => (cur, dst),
+            (None, Some(dst)) => (gpui_kit::Rgba { r: dst.r, g: dst.g, b: dst.b, a: 0.0 }, dst),
+            (Some(cur), None) => (cur, gpui_kit::Rgba { r: cur.r, g: cur.g, b: cur.b, a: 0.0 }),
+            (None, None) => {
+                self.anim = None;
+                self.current = None;
+                return;
+            }
+        };
+        const STEPS: u32 = 22;
+        self.anim = Some(cx.spawn(async move |this, cx| {
+            for step in 1..=STEPS {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(38))
+                    .await;
+                let t = step as f32 / STEPS as f32;
+                let e = t * t * (3.0 - 2.0 * t);
+                let blended = gpui_kit::Rgba {
+                    r: from.r + (to.r - from.r) * e,
+                    g: from.g + (to.g - from.g) * e,
+                    b: from.b + (to.b - from.b) * e,
+                    a: from.a + (to.a - from.a) * e,
+                };
+                let updated = this.update(cx, |this, cx| {
+                    if step == STEPS && next.is_none() {
+                        this.current = None;
+                        this.anim = None;
+                    } else {
+                        this.current = Some(blended);
+                        if step == STEPS {
+                            this.anim = None;
+                        }
+                    }
+                    cx.notify();
+                });
+                if updated.is_err() {
+                    break;
+                }
+            }
+        }));
     }
 }
 
 impl Render for AmbientGlow {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let settings = store::settings_snapshot();
-        let glow = settings
-            .ambient_mode
-            .then(|| player(cx).read(cx).ambient)
-            .flatten()
-            .map(|c| {
-                let mut h: Hsla = c.into();
-                h.a = if pal(cx).dark { 0.55 } else { 0.35 };
-                h
-            });
+        let desired = Self::desired_color(cx);
+        if !Self::same_color(self.target, desired) {
+            self.animate_to(desired, cx);
+        }
+        let max_a = if pal(cx).dark { 0.55 } else { 0.35 };
+        let glow = self.current.filter(|c| c.a > 0.005).map(|c| {
+            let mut h: Hsla = gpui_kit::Rgba { r: c.r, g: c.g, b: c.b, a: 1.0 }.into();
+            h.a = (c.a * max_a).clamp(0.0, 1.0);
+            h
+        });
         div()
             .absolute()
             .inset_0()

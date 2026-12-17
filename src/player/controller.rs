@@ -576,7 +576,7 @@ impl Player {
         }
 
         let t_init = std::time::Instant::now();
-        let use_native_dcomp = cfg!(windows) && s.gpu_mpv_player;
+        let use_native_dcomp = cfg!(windows) && s.gpu_mpv_player && gpui_kit::dcomp_video::is_renderer_ready();
         let mut used_native = false;
         let created = if use_native_dcomp {
             let mut gpu_opts = common.clone();
@@ -585,8 +585,8 @@ impl Player {
                 ("gpu-context".into(), "d3d11".into()),
                 ("d3d11-output-mode".into(), "composition".into()),
                 ("d3d11-composition-size".into(), "640x360".into()),
-                ("force-window".into(), "yes".into()),
-                ("hwdec".into(), if s.hwdec { "auto-safe" } else { "no" }.into()),
+                ("force-window".into(), "immediate".into()),
+                ("hwdec".into(), if s.hwdec { "d3d11va" } else { "no" }.into()),
                 ("profile".into(), "fast".into()),
                 ("scale".into(), "bilinear".into()),
                 ("cscale".into(), "bilinear".into()),
@@ -2725,7 +2725,7 @@ impl Player {
         let panscan = if mode == "fill" { "1.0" } else { "0.0" };
         let ratio = match mode {
             "16:9" | "4:3" | "21:9" | "16:10" | "1:1" => mode,
-            _ => "-1",
+            _ => "no",
         };
         mpv.set("panscan", panscan);
         mpv.set("video-aspect-override", ratio);
@@ -2789,7 +2789,7 @@ impl Player {
                         let c = Rgba { r, g, b, a: 1.0 };
                         let changed = p
                             .ambient
-                            .map(|o| (o.r - c.r).abs() + (o.g - c.g).abs() + (o.b - c.b).abs() > 0.06)
+                            .map(|o| (o.r - c.r).abs() + (o.g - c.g).abs() + (o.b - c.b).abs() > 0.035)
                             .unwrap_or(true);
                         if changed {
                             p.ambient_at = std::time::Instant::now();
