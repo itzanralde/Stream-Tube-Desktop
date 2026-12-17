@@ -1506,13 +1506,15 @@ pub fn pick_formats<'a>(
     };
     let sdr = |f: &StreamFormat| -> u8 { (!is_hdr_codecs(&f.codecs)) as u8 };
     let st = crate::store::settings_snapshot();
-    // "Enhanced bitrate": the highest-bitrate stream at the chosen resolution, whatever its codec
+    // "Enhanced bitrate": highest-bitrate stream at the chosen resolution,
+    // keeping hardware-preferred H.264 priority when `codec_pref == "h264"`.
     let enhanced = st.enhanced_bitrate;
+    let prefer_hw_codec = codec_pref == "h264";
     let video = info
         .video
         .iter()
         .filter(|f| max_height == 0 || fmt_class(f) <= max_height)
-        .max_by_key(|f| if enhanced { (fmt_class(f), sdr(f), f.fps, f.bitrate as u32 / 1000, codec_rank(f)) } else { (fmt_class(f), sdr(f), f.fps, codec_rank(f), f.bitrate as u32 / 1000) })
+        .max_by_key(|f| if enhanced && !prefer_hw_codec { (fmt_class(f), sdr(f), f.fps, f.bitrate as u32 / 1000, codec_rank(f)) } else { (fmt_class(f), sdr(f), f.fps, codec_rank(f), f.bitrate as u32 / 1000) })
         .or_else(|| info.video.iter().min_by_key(|f| fmt_class(f)));
     let audio = {
         let mut cands: Vec<&StreamFormat> = info.audio.iter().collect();

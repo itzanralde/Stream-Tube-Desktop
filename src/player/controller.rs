@@ -160,6 +160,9 @@ pub struct Player {
     pub audio_track: Option<String>,
     /// "Stats for nerds" overlay
     pub show_stats: bool,
+    /// Tracks whether any overlay controls/annotations/prompts are currently visible
+    /// so idle time-pos ticks can avoid redundant GPUI redraws in native GPU mode.
+    controls_visible: std::cell::Cell<bool>,
 }
 
 impl EventEmitter<PlayerEvent> for Player {}
@@ -373,6 +376,7 @@ impl Player {
             channel_id: None,
             audio_track: None,
             show_stats: false,
+            controls_visible: std::cell::Cell::new(false),
         }
         .with_cx(cx)
     }
@@ -592,8 +596,20 @@ impl Player {
                 ("cscale".into(), "bilinear".into()),
                 ("dscale".into(), "bilinear".into()),
                 ("dither-depth".into(), "no".into()),
+                ("dither".into(), "no".into()),
                 ("deband".into(), "no".into()),
                 ("interpolation".into(), "no".into()),
+                ("correct-downscaling".into(), "no".into()),
+                ("linear-downscaling".into(), "no".into()),
+                ("sigmoid-upscaling".into(), "no".into()),
+                ("fbo-format".into(), "rgba8".into()),
+                ("gpu-dumb-mode".into(), "yes".into()),
+                ("swapchain-depth".into(), "3".into()),
+                ("hwdec-extra-frames".into(), "8".into()),
+                ("vd-lavc-fast".into(), "yes".into()),
+                ("vd-lavc-threads".into(), "2".into()),
+                ("framedrop".into(), "decoder+vo".into()),
+                ("audio-buffer".into(), "0.2".into()),
                 ("demuxer-max-bytes".into(), "64MiB".into()),
                 ("demuxer-max-back-bytes".into(), "16MiB".into()),
             ]);
@@ -730,6 +746,10 @@ impl Player {
         }
     }
 
+    pub fn set_controls_visible(&self, visible: bool) {
+        self.controls_visible.set(visible);
+    }
+
     pub fn mpv(&self) -> Option<Arc<Mpv>> {
         self.mpv.clone()
     }
@@ -849,12 +869,14 @@ impl Player {
             }
             MpvEvent::Prop(name, val) => {
                 // While frames are flowing, the frame event already redraws the player;
-                // in native D3D11 GPU mode throttle clock/cache redraws to 4 Hz while keeping
-                // `self.time` / SponsorBlock triggers instant.
+                // in native D3D11 GPU mode avoid full-window GPUI redraws completely when
+                // the controls/overlays are hidden, and cap visible-controls ticks to 2 Hz.
                 let quiet = matches!(name, "time-pos" | "demuxer-cache-time" | "demuxer-cache-state")
                     && !self.paused
                     && (if self.native_gpu_active && !self.audio_only {
-                        self.last_prop_notify.elapsed() < std::time::Duration::from_millis(250)
+                        let near_endscreen = !self.endscreen.is_empty() && self.duration > 0.0 && self.time >= self.duration - 22.0;
+                        let ui_needs_clock = self.controls_visible.get() || self.loading || self.buffering || self.show_stats || near_endscreen;
+                        !ui_needs_clock || self.last_prop_notify.elapsed() < std::time::Duration::from_millis(500)
                     } else {
                         ((!self.audio_only && self.frame.is_some()) || self.window_hidden)
                             && self.last_prop_notify.elapsed() < std::time::Duration::from_millis(500)
@@ -1333,7 +1355,11 @@ impl Player {
             }
         }
         self.set_muted_by_sb(in_mute);
+        let prompt_changed = self.sb_prompt.as_ref().map(|s| s.uuid.as_str()) != prompt.as_ref().map(|s| s.uuid.as_str());
         self.sb_prompt = prompt;
+        if prompt_changed {
+            cx.notify();
+        }
     }
 
     fn set_muted_by_sb(&mut self, on: bool) {
@@ -1844,7 +1870,7 @@ impl Player {
         self.loop_video = s.loop_video;
         if let Some(m) = &self.mpv {
             let hw_val = if m.is_native_wid() {
-                if s.hwdec { "auto-safe" } else { "no" }
+                if s.hwdec { "d3d11va" } else { "no" }
             } else if s.hwdec {
                 "auto-copy"
             } else {
@@ -2747,7 +2773,7 @@ impl Player {
         self.ambient_task = Some(cx.spawn(async move |this, cx| {
             let mut first = true;
             loop {
-                let wait_ms = if first { 400 } else { 1000 };
+                let wait_ms = if first { 400 } else { 1500 };
                 first = false;
                 cx.background_executor().timer(std::time::Duration::from_millis(wait_ms)).await;
                 let step = this.update(cx, |p, _| {
@@ -2789,7 +2815,7 @@ impl Player {
                         let c = Rgba { r, g, b, a: 1.0 };
                         let changed = p
                             .ambient
-                            .map(|o| (o.r - c.r).abs() + (o.g - c.g).abs() + (o.b - c.b).abs() > 0.035)
+                            .map(|o| (o.r - c.r).abs() + (o.g - c.g).abs() + (o.b - c.b).abs() > 0.05)
                             .unwrap_or(true);
                         if changed {
                             p.ambient_at = std::time::Instant::now();

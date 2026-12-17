@@ -637,6 +637,11 @@ impl Render for PlayerView {
             }
         };
         pl.set_caption_margin(caption_margin);
+        let has_annotations = !mini && !audio_only && settings.annotations && !pl.annotations.is_empty();
+        let has_hl = pl.highlight().is_some() && time < 30.0;
+        pl.set_controls_visible(
+            show || mini || self.drag_seek.is_some() || self.menu.is_some() || pl.show_stats || pl.sb_prompt.is_some() || has_annotations || has_hl
+        );
         let round_all = !mini && !self.pip && !ui.fullscreen && !ui.windowed && !settings.theater_mode;
         let radius = if mini { (mini_player_radius().to_pixels(window.rem_size()) - px(1.)).max(px(0.)) } else { px(12.) };
         let corners = if round_all {
@@ -862,6 +867,13 @@ impl Render for PlayerView {
             None
         };
 
+        let swapchain_ptr = if native_gpu {
+            mpv.as_ref().map_or(0, |m| m.display_swapchain())
+        } else {
+            0
+        };
+        let show_native_video = native_gpu && swapchain_ptr != 0 && !loading && !audio_only && error.is_none() && short_cover.is_none();
+
         let mut root = div()
             .id(if mini { "player-mini" } else { "player-main" })
             .relative()
@@ -881,7 +893,7 @@ impl Render for PlayerView {
             })
             // the mini player's progress strip is a seek bar: a pointer over it seeks
             .when(self.drag_seek.is_some() || (mini && self.hover_frac.is_some()), |d| d.cursor_pointer())
-            .bg(black())
+            .when(!show_native_video, |d| d.bg(black()))
             .child({
                 let cell = self.root_bounds.clone();
                 canvas(move |b, _, _| cell.set(b), |_, _, _, _| {}).absolute().size_full()
@@ -974,12 +986,6 @@ impl Render for PlayerView {
                 cx.listener(|this, _: &MouseUpEvent, _, cx| this.finish_drag(cx)),
             );
 
-        let swapchain_ptr = if native_gpu {
-            mpv.as_ref().map_or(0, |m| m.display_swapchain())
-        } else {
-            0
-        };
-        let show_native_video = native_gpu && swapchain_ptr != 0 && !loading && !audio_only && error.is_none() && short_cover.is_none();
         let page_clip = (!mini && !self.pip)
             .then(|| cx.try_global::<crate::ui::slot::PageClip>().and_then(|c| c.0.get()))
             .flatten();

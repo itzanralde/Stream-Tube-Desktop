@@ -108,11 +108,11 @@ impl AmbientGlow {
                 return;
             }
         };
-        const STEPS: u32 = 22;
+        const STEPS: u32 = 10;
         self.anim = Some(cx.spawn(async move |this, cx| {
             for step in 1..=STEPS {
                 cx.background_executor()
-                    .timer(std::time::Duration::from_millis(38))
+                    .timer(std::time::Duration::from_millis(80))
                     .await;
                 let t = step as f32 / STEPS as f32;
                 let e = t * t * (3.0 - 2.0 * t);
@@ -162,8 +162,8 @@ impl Render for AmbientGlow {
                 d.shadow(vec![BoxShadow {
                     color,
                     offset: point(px(0.), px(0.)),
-                    blur_radius: px(64.),
-                    spread_radius: px(12.),
+                    blur_radius: px(36.),
+                    spread_radius: px(6.),
                     inset: false,
                 }])
             })
