@@ -244,205 +244,297 @@ fn render_avatar_circle(account: Option<&Account>, size_px: f32) -> Div {
     }
 }
 
-/// Renders the decorative layered pink shapes + 1 of 6 random cute corner figures
-/// peeking up from the bottom-right corner, inspired by YouTube on Android TV.
+/// Renders 1 of 6 random abstract 3D-styled geometric compositions in the bottom-right corner,
+/// matching the smooth layered pink/coral/magenta shapes from YouTube on Android TV.
 fn render_corner_figure(kind: u8) -> Div {
-    let character = match kind % 6 {
-        // 0: Cute cloud/ghost buddy (inspired by the YouTube TV kids character)
-        0 => div()
-            .relative()
-            .w(px(116.))
-            .h(px(108.))
-            // little waving arms
-            .child(div().absolute().top(px(46.)).left(px(0.)).w(px(22.)).h(px(14.)).rounded_full().bg(rgb(0xFFF3F7)))
-            .child(div().absolute().top(px(40.)).right(px(0.)).w(px(22.)).h(px(14.)).rounded_full().bg(rgb(0xFFF3F7)))
-            // round fluffy body
-            .child(
-                div()
-                    .absolute()
-                    .top(px(14.))
-                    .left(px(13.))
-                    .w(px(90.))
-                    .h(px(88.))
-                    .rounded_full()
-                    .bg(rgb(0xFFF3F7))
-                    .border_2()
-                    .border_color(rgb(0xF4B6CB))
-                    // eyes
-                    .child(div().absolute().top(px(30.)).left(px(22.)).size(px(9.)).rounded_full().bg(rgb(0x3D1528)))
-                    .child(div().absolute().top(px(30.)).right(px(22.)).size(px(9.)).rounded_full().bg(rgb(0x3D1528)))
-                    // rosy cheeks
-                    .child(div().absolute().top(px(42.)).left(px(13.)).w(px(14.)).h(px(8.)).rounded_full().bg(rgb(0xFF9EB8)))
-                    .child(div().absolute().top(px(42.)).right(px(13.)).w(px(14.)).h(px(8.)).rounded_full().bg(rgb(0xFF9EB8)))
-                    // smile
-                    .child(div().absolute().top(px(44.)).left(px(37.)).w(px(16.)).h(px(9.)).rounded_b_full().bg(rgb(0xE85D88))),
-            ),
-        // 1: Cozy pink-eared kitty
-        1 => div()
-            .relative()
-            .w(px(116.))
-            .h(px(112.))
-            // ears
-            .child(div().absolute().top(px(6.)).left(px(18.)).w(px(28.)).h(px(32.)).rounded_t_full().bg(rgb(0xFFE9F0)).border_2().border_color(rgb(0xF29BB8)))
-            .child(div().absolute().top(px(6.)).right(px(18.)).w(px(28.)).h(px(32.)).rounded_t_full().bg(rgb(0xFFE9F0)).border_2().border_color(rgb(0xF29BB8)))
-            // head
-            .child(
-                div()
-                    .absolute()
-                    .top(px(22.))
-                    .left(px(13.))
-                    .w(px(90.))
-                    .h(px(82.))
-                    .rounded_full()
-                    .bg(rgb(0xFFE9F0))
-                    .border_2()
-                    .border_color(rgb(0xF29BB8))
-                    // happy eyes
-                    .child(div().absolute().top(px(28.)).left(px(20.)).w(px(12.)).h(px(6.)).rounded_t_full().border_t_2().border_color(rgb(0x3D1528)))
-                    .child(div().absolute().top(px(28.)).right(px(20.)).w(px(12.)).h(px(6.)).rounded_t_full().border_t_2().border_color(rgb(0x3D1528)))
-                    // pink nose & cheeks
-                    .child(div().absolute().top(px(38.)).left(px(40.)).w(px(10.)).h(px(7.)).rounded_full().bg(rgb(0xFF6B9A)))
-                    .child(div().absolute().top(px(38.)).left(px(12.)).w(px(13.)).h(px(8.)).rounded_full().bg(rgb(0xFFA6C1)))
-                    .child(div().absolute().top(px(38.)).right(px(12.)).w(px(13.)).h(px(8.)).rounded_full().bg(rgb(0xFFA6C1)))
-                    // whiskers
-                    .child(div().absolute().top(px(38.)).left(px(-6.)).w(px(16.)).h(px(2.)).bg(rgb(0xD87A9B)))
-                    .child(div().absolute().top(px(45.)).left(px(-6.)).w(px(16.)).h(px(2.)).bg(rgb(0xD87A9B)))
-                    .child(div().absolute().top(px(38.)).right(px(-6.)).w(px(16.)).h(px(2.)).bg(rgb(0xD87A9B)))
-                    .child(div().absolute().top(px(45.)).right(px(-6.)).w(px(16.)).h(px(2.)).bg(rgb(0xD87A9B))),
-            ),
-        // 2: Cozy bear
-        2 => div()
-            .relative()
-            .w(px(116.))
-            .h(px(112.))
-            .child(div().absolute().top(px(10.)).left(px(14.)).size(px(28.)).rounded_full().bg(rgb(0xF7D3B5)).child(div().absolute().inset(px(6.)).rounded_full().bg(rgb(0xE89C84))))
-            .child(div().absolute().top(px(10.)).right(px(14.)).size(px(28.)).rounded_full().bg(rgb(0xF7D3B5)).child(div().absolute().inset(px(6.)).rounded_full().bg(rgb(0xE89C84))))
-            .child(
-                div()
-                    .absolute()
-                    .top(px(22.))
-                    .left(px(13.))
-                    .w(px(90.))
-                    .h(px(84.))
-                    .rounded_full()
-                    .bg(rgb(0xF7D3B5))
-                    .child(div().absolute().top(px(26.)).left(px(22.)).size(px(9.)).rounded_full().bg(rgb(0x2D1B14)))
-                    .child(div().absolute().top(px(26.)).right(px(22.)).size(px(9.)).rounded_full().bg(rgb(0x2D1B14)))
-                    // snout
-                    .child(
-                        div()
-                            .absolute()
-                            .top(px(36.))
-                            .left(px(27.))
-                            .w(px(36.))
-                            .h(px(26.))
-                            .rounded_full()
-                            .bg(rgb(0xFFF3E6))
-                            .child(div().absolute().top(px(5.)).left(px(13.)).w(px(10.)).h(px(7.)).rounded_full().bg(rgb(0x3D231A)))
-                            .child(div().absolute().top(px(14.)).left(px(12.)).w(px(12.)).h(px(6.)).rounded_b_full().bg(rgb(0xE8728C))),
-                    ),
-            ),
-        // 3: Playful bunny
-        3 => div()
-            .relative()
-            .w(px(116.))
-            .h(px(122.))
-            // tall ears
-            .child(div().absolute().top(px(0.)).left(px(24.)).w(px(22.)).h(px(46.)).rounded_full().bg(rgb(0xFFFFFF)).child(div().absolute().top(px(8.)).left(px(5.)).w(px(12.)).h(px(28.)).rounded_full().bg(rgb(0xFF9EBB))))
-            .child(div().absolute().top(px(0.)).right(px(24.)).w(px(22.)).h(px(46.)).rounded_full().bg(rgb(0xFFFFFF)).child(div().absolute().top(px(8.)).left(px(5.)).w(px(12.)).h(px(28.)).rounded_full().bg(rgb(0xFF9EBB))))
-            .child(
-                div()
-                    .absolute()
-                    .top(px(34.))
-                    .left(px(15.))
-                    .w(px(86.))
-                    .h(px(80.))
-                    .rounded_full()
-                    .bg(rgb(0xFFFFFF))
-                    .child(div().absolute().top(px(26.)).left(px(20.)).size(px(9.)).rounded_full().bg(rgb(0x331624)))
-                    .child(div().absolute().top(px(26.)).right(px(20.)).size(px(9.)).rounded_full().bg(rgb(0x331624)))
-                    .child(div().absolute().top(px(36.)).left(px(11.)).w(px(13.)).h(px(7.)).rounded_full().bg(rgb(0xFFA8C4)))
-                    .child(div().absolute().top(px(36.)).right(px(11.)).w(px(13.)).h(px(7.)).rounded_full().bg(rgb(0xFFA8C4)))
-                    .child(div().absolute().top(px(36.)).left(px(38.)).w(px(10.)).h(px(6.)).rounded_full().bg(rgb(0xFF6E9A))),
-            ),
-        // 4: Cute mini retro TV-bot
-        4 => div()
-            .relative()
-            .w(px(116.))
-            .h(px(114.))
-            // antenna
-            .child(div().absolute().top(px(2.)).left(px(52.)).size(px(12.)).rounded_full().bg(rgb(0xFF709A)))
-            .child(div().absolute().top(px(12.)).left(px(56.)).w(px(4.)).h(px(16.)).bg(rgb(0xF6C3D5)))
-            // rounded bot head
-            .child(
-                div()
-                    .absolute()
-                    .top(px(24.))
-                    .left(px(11.))
-                    .w(px(94.))
-                    .h(px(80.))
-                    .rounded_2xl()
-                    .bg(rgb(0xFFF0F5))
-                    .border_2()
-                    .border_color(rgb(0xF29CB9))
-                    // visor screen
-                    .child(
-                        div()
-                            .absolute()
-                            .top(px(16.))
-                            .left(px(12.))
-                            .w(px(70.))
-                            .h(px(44.))
-                            .rounded_xl()
-                            .bg(rgb(0x281020))
-                            .child(div().absolute().top(px(14.)).left(px(14.)).size(px(11.)).rounded_full().bg(rgb(0x64F5E8)))
-                            .child(div().absolute().top(px(14.)).right(px(14.)).size(px(11.)).rounded_full().bg(rgb(0x64F5E8)))
-                            .child(div().absolute().top(px(29.)).left(px(28.)).w(px(14.)).h(px(6.)).rounded_b_full().bg(rgb(0xFF7FA8))),
-                    ),
-            ),
-        // 5: Pink axolotl buddy
-        _ => div()
-            .relative()
-            .w(px(124.))
-            .h(px(108.))
-            // side frills
-            .child(div().absolute().top(px(26.)).left(px(2.)).w(px(18.)).h(px(10.)).rounded_full().bg(rgb(0xFF5E96)))
-            .child(div().absolute().top(px(40.)).left(px(0.)).w(px(18.)).h(px(10.)).rounded_full().bg(rgb(0xFF5E96)))
-            .child(div().absolute().top(px(26.)).right(px(2.)).w(px(18.)).h(px(10.)).rounded_full().bg(rgb(0xFF5E96)))
-            .child(div().absolute().top(px(40.)).right(px(0.)).w(px(18.)).h(px(10.)).rounded_full().bg(rgb(0xFF5E96)))
-            // face
-            .child(
-                div()
-                    .absolute()
-                    .top(px(16.))
-                    .left(px(16.))
-                    .w(px(92.))
-                    .h(px(84.))
-                    .rounded_full()
-                    .bg(rgb(0xFFC2D7))
-                    .border_2()
-                    .border_color(rgb(0xFF8FB6))
-                    .child(div().absolute().top(px(28.)).left(px(20.)).size(px(9.)).rounded_full().bg(rgb(0x361124)))
-                    .child(div().absolute().top(px(28.)).right(px(20.)).size(px(9.)).rounded_full().bg(rgb(0x361124)))
-                    .child(div().absolute().top(px(42.)).left(px(33.)).w(px(26.)).h(px(10.)).rounded_b_full().bg(rgb(0xE84B7D))),
-            ),
-    };
-
-    div()
+    let base = div()
         .absolute()
         .bottom_0()
         .right_0()
-        .w(px(420.))
-        .h(px(240.))
-        .overflow_hidden()
-        // back pink hill
-        .child(div().absolute().bottom(px(-75.)).right(px(-30.)).w(px(250.)).h(px(210.)).rounded_full().bg(rgb(0xC93D6F)))
-        // left foreground pink curve (like the YouTube TV abstract 3D blobs)
-        .child(div().absolute().bottom(px(-95.)).right(px(130.)).w(px(230.)).h(px(180.)).rounded_full().bg(rgb(0xE96592)))
-        // front bright pink hill
-        .child(div().absolute().bottom(px(-85.)).right(px(20.)).w(px(210.)).h(px(195.)).rounded_full().bg(rgb(0xF698B8)))
-        // random cute character peeking from behind the hill
-        .child(div().absolute().bottom(px(58.)).right(px(64.)).child(character))
+        .w(px(520.))
+        .h(px(300.))
+        .overflow_hidden();
+
+    match kind % 6 {
+        // 0: Classic YouTube TV layered smooth waves / hills
+        0 => base
+            .child(
+                div()
+                    .absolute()
+                    .bottom(px(-115.))
+                    .right(px(-55.))
+                    .w(px(340.))
+                    .h(px(280.))
+                    .rounded_full()
+                    .bg(linear_gradient(
+                        150.,
+                        linear_color_stop(rgb(0xF86B9D), 0.),
+                        linear_color_stop(rgb(0x9E194B), 1.),
+                    )),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .bottom(px(-135.))
+                    .right(px(145.))
+                    .w(px(310.))
+                    .h(px(235.))
+                    .rounded_full()
+                    .bg(linear_gradient(
+                        135.,
+                        linear_color_stop(rgb(0xFF96BA), 0.),
+                        linear_color_stop(rgb(0xC92D67), 1.),
+                    )),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .bottom(px(-125.))
+                    .right(px(10.))
+                    .w(px(270.))
+                    .h(px(250.))
+                    .rounded_full()
+                    .bg(linear_gradient(
+                        160.,
+                        linear_color_stop(rgb(0xFFC4DA), 0.),
+                        linear_color_stop(rgb(0xEA5388), 1.),
+                    )),
+            ),
+        // 1: Overlapping glowing 3D spheres & soft ring
+        1 => base
+            .child(
+                div()
+                    .absolute()
+                    .bottom(px(30.))
+                    .right(px(95.))
+                    .size(px(170.))
+                    .rounded_full()
+                    .border(px(18.))
+                    .border_color(hsla(0.92, 0.85, 0.72, 0.22)),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .bottom(px(-60.))
+                    .right(px(-35.))
+                    .size(px(230.))
+                    .rounded_full()
+                    .bg(linear_gradient(
+                        140.,
+                        linear_color_stop(rgb(0xFF7AA8), 0.),
+                        linear_color_stop(rgb(0x7A103B), 1.),
+                    )),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .bottom(px(-75.))
+                    .right(px(135.))
+                    .size(px(165.))
+                    .rounded_full()
+                    .bg(linear_gradient(
+                        135.,
+                        linear_color_stop(rgb(0xFFB3CD), 0.),
+                        linear_color_stop(rgb(0xCF2E6A), 1.),
+                    )),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .bottom(px(110.))
+                    .right(px(45.))
+                    .size(px(74.))
+                    .rounded_full()
+                    .bg(linear_gradient(
+                        130.,
+                        linear_color_stop(rgb(0xFFD6E5), 0.),
+                        linear_color_stop(rgb(0xE84B84), 1.),
+                    )),
+            ),
+        // 2: Smooth layered concentric arches (sunset arcs)
+        2 => base
+            .child(
+                div()
+                    .absolute()
+                    .bottom(px(-150.))
+                    .right(px(-110.))
+                    .size(px(420.))
+                    .rounded_full()
+                    .bg(linear_gradient(
+                        145.,
+                        linear_color_stop(rgb(0xDF3D78), 0.),
+                        linear_color_stop(rgb(0x6D0B33), 1.),
+                    )),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .bottom(px(-135.))
+                    .right(px(-85.))
+                    .size(px(330.))
+                    .rounded_full()
+                    .bg(linear_gradient(
+                        145.,
+                        linear_color_stop(rgb(0xFF79A8), 0.),
+                        linear_color_stop(rgb(0xAF1B54), 1.),
+                    )),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .bottom(px(-120.))
+                    .right(px(-60.))
+                    .size(px(240.))
+                    .rounded_full()
+                    .bg(linear_gradient(
+                        145.,
+                        linear_color_stop(rgb(0xFFC2D7), 0.),
+                        linear_color_stop(rgb(0xE84680), 1.),
+                    )),
+            ),
+        // 3: Soft rounded pills / ribbons rising from the corner
+        3 => base
+            .child(
+                div()
+                    .absolute()
+                    .bottom(px(-40.))
+                    .right(px(205.))
+                    .w(px(110.))
+                    .h(px(185.))
+                    .rounded_full()
+                    .bg(linear_gradient(
+                        170.,
+                        linear_color_stop(rgb(0xFF9EC0), 0.),
+                        linear_color_stop(rgb(0xA1194D), 1.),
+                    )),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .bottom(px(-30.))
+                    .right(px(95.))
+                    .w(px(125.))
+                    .h(px(235.))
+                    .rounded_full()
+                    .bg(linear_gradient(
+                        170.,
+                        linear_color_stop(rgb(0xFFC4D9), 0.),
+                        linear_color_stop(rgb(0xD83873), 1.),
+                    )),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .bottom(px(-50.))
+                    .right(px(-15.))
+                    .w(px(130.))
+                    .h(px(205.))
+                    .rounded_full()
+                    .bg(linear_gradient(
+                        170.,
+                        linear_color_stop(rgb(0xFF70A2), 0.),
+                        linear_color_stop(rgb(0x7C0F3B), 1.),
+                    )),
+            ),
+        // 4: Smooth rounded geometric blocks (Material-style)
+        4 => base
+            .child(
+                div()
+                    .absolute()
+                    .bottom(px(-55.))
+                    .right(px(125.))
+                    .w(px(195.))
+                    .h(px(195.))
+                    .rounded(px(56.))
+                    .bg(linear_gradient(
+                        140.,
+                        linear_color_stop(rgb(0xFF8FB6), 0.),
+                        linear_color_stop(rgb(0x9E194C), 1.),
+                    )),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .bottom(px(-70.))
+                    .right(px(-30.))
+                    .w(px(220.))
+                    .h(px(220.))
+                    .rounded(px(64.))
+                    .bg(linear_gradient(
+                        145.,
+                        linear_color_stop(rgb(0xFFC4DA), 0.),
+                        linear_color_stop(rgb(0xDE3D79), 1.),
+                    )),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .bottom(px(115.))
+                    .right(px(55.))
+                    .w(px(86.))
+                    .h(px(86.))
+                    .rounded(px(28.))
+                    .bg(linear_gradient(
+                        135.,
+                        linear_color_stop(rgb(0xFFE0EC), 0.),
+                        linear_color_stop(rgb(0xF06295), 1.),
+                    )),
+            ),
+        // 5: Floating glossy droplets / bubbles
+        _ => base
+            .child(
+                div()
+                    .absolute()
+                    .bottom(px(-85.))
+                    .right(px(-40.))
+                    .size(px(240.))
+                    .rounded_full()
+                    .bg(linear_gradient(
+                        140.,
+                        linear_color_stop(rgb(0xFF82AE), 0.),
+                        linear_color_stop(rgb(0x881340), 1.),
+                    )),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .bottom(px(10.))
+                    .right(px(155.))
+                    .size(px(118.))
+                    .rounded_full()
+                    .bg(linear_gradient(
+                        135.,
+                        linear_color_stop(rgb(0xFFBBD3), 0.),
+                        linear_color_stop(rgb(0xD33570), 1.),
+                    )),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .bottom(px(135.))
+                    .right(px(95.))
+                    .size(px(62.))
+                    .rounded_full()
+                    .bg(linear_gradient(
+                        135.,
+                        linear_color_stop(rgb(0xFFD9E7), 0.),
+                        linear_color_stop(rgb(0xEA5388), 1.),
+                    )),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .bottom(px(85.))
+                    .right(px(22.))
+                    .size(px(44.))
+                    .rounded_full()
+                    .bg(linear_gradient(
+                        135.,
+                        linear_color_stop(rgb(0xFFE6EF), 0.),
+                        linear_color_stop(rgb(0xF472A0), 1.),
+                    )),
+            ),
+    }
 }
 
 impl Render for AccountPicker {

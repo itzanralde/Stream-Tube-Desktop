@@ -5209,7 +5209,7 @@ impl Render for AppView {
         }
         if let Some(picker) = &self.account_picker {
             return root
-                .child(picker.clone())
+                .child(div().flex_1().size_full().child(picker.clone()))
                 .children(self.render_dialog(cx))
                 .child(deferred(self.render_toasts(cx)).with_priority(5));
         }
