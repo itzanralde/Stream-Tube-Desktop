@@ -1,6 +1,6 @@
 //! YouTube Android TV-inspired account picker shown before loading Home.
-use crate::api::auth::{Account, has_stored_account, other_accounts, stored_account};
-use crate::store::{has_account_password, verify_account_password};
+use crate::api::auth::{Account, account_lock_key, has_stored_account, other_accounts, stored_account};
+use crate::store::{has_account_password_for, verify_account_password_for};
 use crate::ui::*;
 
 pub fn tr(en: &'static str, ru: &'static str) -> &'static str {
@@ -31,6 +31,10 @@ impl UnlockTarget {
             Self::Active { account } => account.as_ref(),
             Self::Other { account, .. } => Some(account),
         }
+    }
+
+    fn lock_key(&self) -> String {
+        self.account().map(account_lock_key).unwrap_or_else(|| "default".to_string())
     }
 }
 
@@ -89,7 +93,8 @@ impl AccountPicker {
     }
 
     fn activate_account(&mut self, target: UnlockTarget, cx: &mut Context<Self>) {
-        if has_account_password() {
+        let key = target.lock_key();
+        if has_account_password_for(&key) {
             self.unlock_target = Some(target);
             self.pin_input.clear();
             self.pin_error = false;
@@ -106,7 +111,8 @@ impl AccountPicker {
         let Some(target) = self.unlock_target.clone() else {
             return;
         };
-        if verify_account_password(&self.pin_input) {
+        let key = target.lock_key();
+        if verify_account_password_for(&key, &self.pin_input) {
             self.unlock_target = None;
             self.pin_input.clear();
             self.pin_error = false;
@@ -540,7 +546,6 @@ fn render_corner_figure(kind: u8) -> Div {
 impl Render for AccountPicker {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let entries = Self::entries();
-        let has_pw = has_account_password();
         let add_idx = entries.len();
         let guest_idx = entries.len() + 1;
 
@@ -566,6 +571,7 @@ impl Render for AccountPicker {
                 },
                 None => UnlockTarget::Active { account: entry.account.clone() },
             };
+            let entry_locked = has_account_password_for(&target.lock_key());
 
             let mut avatar_wrap = div()
                 .relative()
@@ -575,7 +581,7 @@ impl Render for AccountPicker {
                 .border_color(if active_sel { white() } else { hsla(0., 0., 1., 0.16) })
                 .child(render_avatar_circle(entry.account.as_ref(), 140.));
 
-            if has_pw {
+            if entry_locked {
                 avatar_wrap = avatar_wrap.child(
                     div()
                         .absolute()

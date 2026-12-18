@@ -215,8 +215,10 @@ pub struct Settings {
     pub delete_installer_after_update: bool,
     /// show the YouTube TV-style account picker before loading Home on startup
     pub account_picker_on_start: bool,
-    /// salted SHA-256 hash (`v1:<salt_hex>:<hash_hex>`) for local account entry lock
+    /// deprecated global hash kept for backwards-compatible settings deserialization
     pub account_lock_hash: String,
+    /// per-account salted SHA-256 hashes (`account_lock_key -> v1:<salt_hex>:<hash_hex>`)
+    pub account_lock_hashes: std::collections::BTreeMap<String, String>,
 }
 
 impl Default for Settings {
@@ -313,6 +315,7 @@ impl Default for Settings {
             delete_installer_after_update: true,
             account_picker_on_start: true,
             account_lock_hash: String::new(),
+            account_lock_hashes: std::collections::BTreeMap::new(),
             download_dir: dirs::download_dir()
                 .map(|d| d.join("Stream Tube").to_string_lossy().into_owned())
                 .unwrap_or_default(),
@@ -510,28 +513,21 @@ fn hash_account_password(salt: &[u8; 16], password: &str) -> String {
     hex
 }
 
-pub fn has_account_password() -> bool {
-    !settings_snapshot().account_lock_hash.is_empty()
+fn encode_account_password(password: &str) -> String {
+    if password.is_empty() {
+        return String::new();
+    }
+    let salt: [u8; 16] = rand::random();
+    let mut salt_hex = String::with_capacity(32);
+    for b in salt {
+        use std::fmt::Write;
+        let _ = write!(&mut salt_hex, "{b:02x}");
+    }
+    let digest = hash_account_password(&salt, password);
+    format!("v1:{salt_hex}:{digest}")
 }
 
-pub fn set_account_password(password: &str) {
-    let encoded = if password.is_empty() {
-        String::new()
-    } else {
-        let salt: [u8; 16] = rand::random();
-        let mut salt_hex = String::with_capacity(32);
-        for b in salt {
-            use std::fmt::Write;
-            let _ = write!(&mut salt_hex, "{b:02x}");
-        }
-        let digest = hash_account_password(&salt, password);
-        format!("v1:{salt_hex}:{digest}")
-    };
-    update_settings(|s| s.account_lock_hash = encoded);
-}
-
-pub fn verify_account_password(password: &str) -> bool {
-    let stored = settings_snapshot().account_lock_hash.clone();
+fn verify_encoded_password(stored: &str, password: &str) -> bool {
     let Some(rest) = stored.strip_prefix("v1:") else {
         return stored.is_empty();
     };
@@ -554,6 +550,35 @@ pub fn verify_account_password(password: &str) -> bool {
         diff |= a ^ b;
     }
     diff == 0
+}
+
+pub fn has_account_password_for(key: &str) -> bool {
+    settings_snapshot()
+        .account_lock_hashes
+        .get(key)
+        .is_some_and(|h| !h.is_empty())
+}
+
+pub fn set_account_password_for(key: &str, password: &str) {
+    let encoded = encode_account_password(password);
+    let key = key.to_string();
+    update_settings(|s| {
+        // Clear legacy global hash once per-account locks are managed
+        s.account_lock_hash.clear();
+        if encoded.is_empty() {
+            s.account_lock_hashes.remove(&key);
+        } else {
+            s.account_lock_hashes.insert(key, encoded);
+        }
+    });
+}
+
+pub fn verify_account_password_for(key: &str, password: &str) -> bool {
+    let snap = settings_snapshot();
+    match snap.account_lock_hashes.get(key) {
+        Some(stored) => verify_encoded_password(stored, password),
+        None => true,
+    }
 }
 
 /// The profile holds the sign-in (OAuth tokens and Google cookies), so on Linux and
@@ -2008,17 +2033,10 @@ mod progress_queue_tests {
 
     #[test]
     fn account_password_hash_and_verify() {
-        let encoded = {
-            let salt = [7u8; 16];
-            let mut salt_hex = String::with_capacity(32);
-            for b in salt {
-                use std::fmt::Write;
-                let _ = write!(&mut salt_hex, "{b:02x}");
-            }
-            let digest = hash_account_password(&salt, "secret123");
-            format!("v1:{salt_hex}:{digest}")
-        };
+        let encoded = encode_account_password("secret123");
         assert!(encoded.starts_with("v1:"));
         assert_eq!(encoded.len(), 3 + 32 + 1 + 64);
+        assert!(verify_encoded_password(&encoded, "secret123"));
+        assert!(!verify_encoded_password(&encoded, "wrong"));
     }
 }

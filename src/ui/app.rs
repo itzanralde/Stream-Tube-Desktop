@@ -564,11 +564,12 @@ pub enum PasswordLockAction {
     Remove,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PasswordLockStep {
     SetNew,
     VerifyOldForChange,
     VerifyOldForRemove,
+    VerifyForSwitch { index: usize, account_name: String },
 }
 
 pub enum Dialog {
@@ -578,7 +579,7 @@ pub enum Dialog {
     SaveToPlaylist(VideoItem),
     TextPrompt { title: String, placeholder: String, on_submit: Arc<dyn Fn(String, &mut Window, &mut App)> },
     Confirm { title: String, body: String, confirm: String, on_confirm: Arc<dyn Fn(&mut Window, &mut App)> },
-    PasswordLock { step: PasswordLockStep, input: String, error: Option<&'static str> },
+    PasswordLock { key: String, step: PasswordLockStep, input: String, error: Option<&'static str> },
     /// a newer version is on GitHub
     Update,
 }
@@ -741,7 +742,9 @@ fn open_account_switcher(pos: Point<Pixels>, window: &mut Window, cx: &mut App) 
         first = false;
     }
     for (i, other) in crate::api::auth::other_accounts().iter().enumerate() {
-        let item = MenuItem::new("circle-user", label(other), move |_, cx| switch_account(i, cx));
+        let locked = store::has_account_password_for(&crate::api::auth::account_lock_key(other));
+        let item_icon = if locked { "lock" } else { "circle-user" };
+        let item = MenuItem::new(item_icon, label(other), move |window, cx| switch_account(i, window, cx));
         items.push(if first { item.divider(true) } else { item });
         first = false;
     }
@@ -750,7 +753,26 @@ fn open_account_switcher(pos: Point<Pixels>, window: &mut Window, cx: &mut App) 
     open_menu(pos, items, window, cx);
 }
 
-fn switch_account(index: usize, cx: &mut App) {
+fn switch_account(index: usize, window: &mut Window, cx: &mut App) {
+    if let Some(target) = crate::api::auth::other_accounts().get(index).cloned() {
+        let key = crate::api::auth::account_lock_key(&target);
+        if store::has_account_password_for(&key) {
+            open_dialog(
+                Dialog::PasswordLock {
+                    key,
+                    step: PasswordLockStep::VerifyForSwitch {
+                        index,
+                        account_name: target.name,
+                    },
+                    input: String::new(),
+                    error: None,
+                },
+                window,
+                cx,
+            );
+            return;
+        }
+    }
     let Some(acc) = crate::api::auth::switch_to(index) else { return };
     toast(cx, tf!("Switched to {0}", acc.name));
     after_account_change(cx);
@@ -859,7 +881,7 @@ pub fn confirm(title: &str, body: &str, confirm: &str, window: &mut Window, cx: 
     );
 }
 
-pub fn open_password_lock(action: PasswordLockAction, window: &mut Window, cx: &mut App) {
+pub fn open_password_lock(action: PasswordLockAction, key: String, window: &mut Window, cx: &mut App) {
     let step = match action {
         PasswordLockAction::Set => PasswordLockStep::SetNew,
         PasswordLockAction::Change => PasswordLockStep::VerifyOldForChange,
@@ -867,6 +889,7 @@ pub fn open_password_lock(action: PasswordLockAction, window: &mut Window, cx: &
     };
     open_dialog(
         Dialog::PasswordLock {
+            key,
             step,
             input: String::new(),
             error: None,
@@ -1955,9 +1978,10 @@ impl AppView {
 
     fn submit_password_lock(&mut self, cx: &mut Context<Self>) {
         use crate::ui::account_picker::tr;
-        let Some(Dialog::PasswordLock { step, input, error }) = &mut self.dialog else {
+        let Some(Dialog::PasswordLock { key, step, input, error }) = &mut self.dialog else {
             return;
         };
+        let key = key.clone();
         match step {
             PasswordLockStep::SetNew => {
                 let pw = input.trim().to_string();
@@ -1966,14 +1990,14 @@ impl AppView {
                     cx.notify();
                     return;
                 }
-                store::set_account_password(&pw);
+                store::set_account_password_for(&key, &pw);
                 self.dialog = None;
                 self.rebuild_page = matches!(self.route, Route::Settings);
                 toast(cx, tr("Account password set", "Пароль для входа в аккаунт установлен"));
                 cx.notify();
             }
             PasswordLockStep::VerifyOldForChange => {
-                if store::verify_account_password(input) {
+                if store::verify_account_password_for(&key, input) {
                     *step = PasswordLockStep::SetNew;
                     input.clear();
                     *error = None;
@@ -1984,14 +2008,28 @@ impl AppView {
                 cx.notify();
             }
             PasswordLockStep::VerifyOldForRemove => {
-                if store::verify_account_password(input) {
-                    store::set_account_password("");
+                if store::verify_account_password_for(&key, input) {
+                    store::set_account_password_for(&key, "");
                     self.dialog = None;
                     self.rebuild_page = matches!(self.route, Route::Settings);
                     toast(cx, tr("Account password removed", "Пароль снят"));
                 } else {
                     input.clear();
                     *error = Some(tr("Incorrect current password", "Неверный текущий пароль"));
+                }
+                cx.notify();
+            }
+            PasswordLockStep::VerifyForSwitch { index, .. } => {
+                let idx = *index;
+                if store::verify_account_password_for(&key, input) {
+                    self.dialog = None;
+                    if let Some(acc) = crate::api::auth::switch_to(idx) {
+                        toast(cx, tf!("Switched to {0}", acc.name));
+                        after_account_change(cx);
+                    }
+                } else {
+                    input.clear();
+                    *error = Some(tr("Incorrect password", "Неверный пароль"));
                 }
                 cx.notify();
             }
@@ -4944,23 +4982,32 @@ impl AppView {
                     ),
                 )
                 .into_any_element(),
-            Dialog::PasswordLock { step, input, error } => {
+            Dialog::PasswordLock { step, input, error, .. } => {
                 use crate::ui::account_picker::tr;
-                let (title, placeholder, action_label) = match step {
+                let (title, placeholder, action_label): (String, &'static str, &'static str) = match step {
                     PasswordLockStep::SetNew => (
-                        tr("Set account password", "Новый пароль на аккаунт"),
+                        tr("Set account password", "Новый пароль на аккаунт").to_string(),
                         tr("Enter new password", "Введите новый пароль"),
                         tr("Save", "Сохранить"),
                     ),
                     PasswordLockStep::VerifyOldForChange => (
-                        tr("Change account password", "Смена пароля"),
+                        tr("Change account password", "Смена пароля").to_string(),
                         tr("Enter current password", "Введите текущий пароль"),
                         tr("Continue", "Далее"),
                     ),
                     PasswordLockStep::VerifyOldForRemove => (
-                        tr("Remove account password", "Снятие пароля"),
+                        tr("Remove account password", "Снятие пароля").to_string(),
                         tr("Enter current password", "Введите текущий пароль"),
                         tr("Remove", "Удалить"),
+                    ),
+                    PasswordLockStep::VerifyForSwitch { account_name, .. } => (
+                        if crate::i18n::language() == crate::i18n::AppLanguage::Russian {
+                            format!("Вход в «{account_name}»")
+                        } else {
+                            format!("Switch to {account_name}")
+                        },
+                        tr("Enter password", "Введите пароль"),
+                        tr("Unlock", "Войти"),
                     ),
                 };
                 let dots = "•".repeat(input.chars().count());

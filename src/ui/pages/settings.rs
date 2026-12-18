@@ -1297,35 +1297,55 @@ impl SettingsPage {
 
     fn privacy(&self, cx: &mut Context<Self>) -> Div {
         let s = store::settings_snapshot();
-        let has_pw = store::has_account_password();
-        let pw_ctl = if has_pw {
-            div()
-                .flex()
-                .gap_2()
-                .child(
-                    pill("pw-change", Some("lock"), crate::ui::account_picker::tr("Change", "Изменить"), cx)
-                        .on_click(|_, window, cx| crate::ui::app::open_password_lock(crate::ui::app::PasswordLockAction::Change, window, cx)),
-                )
-                .child(
-                    pill("pw-remove", Some("trash-2"), crate::ui::account_picker::tr("Remove", "Удалить"), cx)
-                        .on_click(|_, window, cx| crate::ui::app::open_password_lock(crate::ui::app::PasswordLockAction::Remove, window, cx)),
-                )
-                .into_any_element()
-        } else {
-            pill("pw-set", Some("lock"), crate::ui::account_picker::tr("Set password", "Установить пароль"), cx)
-                .on_click(|_, window, cx| crate::ui::app::open_password_lock(crate::ui::app::PasswordLockAction::Set, window, cx))
-                .into_any_element()
-        };
-        card(cx)
-            .child(row_text(
+        let active_acc = crate::api::auth::stored_account().filter(|_| crate::api::auth::has_stored_account());
+        let pw_row = if let Some(acc) = active_acc {
+            let key = crate::api::auth::account_lock_key(&acc);
+            let has_pw = store::has_account_password_for(&key);
+            let key_change = key.clone();
+            let key_remove = key.clone();
+            let key_set = key;
+            let pw_ctl = if has_pw {
+                div()
+                    .flex()
+                    .gap_2()
+                    .child(
+                        pill("pw-change", Some("lock"), crate::ui::account_picker::tr("Change", "Изменить"), cx)
+                            .on_click(move |_, window, cx| crate::ui::app::open_password_lock(crate::ui::app::PasswordLockAction::Change, key_change.clone(), window, cx)),
+                    )
+                    .child(
+                        pill("pw-remove", Some("trash-2"), crate::ui::account_picker::tr("Remove", "Удалить"), cx)
+                            .on_click(move |_, window, cx| crate::ui::app::open_password_lock(crate::ui::app::PasswordLockAction::Remove, key_remove.clone(), window, cx)),
+                    )
+                    .into_any_element()
+            } else {
+                pill("pw-set", Some("lock"), crate::ui::account_picker::tr("Set password", "Установить пароль"), cx)
+                    .on_click(move |_, window, cx| crate::ui::app::open_password_lock(crate::ui::app::PasswordLockAction::Set, key_set.clone(), window, cx))
+                    .into_any_element()
+            };
+            let desc = if crate::i18n::language() == crate::i18n::AppLanguage::Russian {
+                format!("Локальный пароль для «{}» на экране выбора и при смене аккаунта", acc.name)
+            } else {
+                format!("Require a local password for \"{}\" on startup and when switching accounts", acc.name)
+            };
+            row_text(
                 crate::ui::account_picker::tr("Account entry password", "Пароль на вход в аккаунт"),
-                crate::ui::account_picker::tr(
-                    "Require a local password when entering an account from the profile screen",
-                    "Запрашивать локальный пароль при входе в аккаунт, чтобы защитить рекомендации",
-                ),
+                &desc,
                 pw_ctl,
                 cx,
-            ))
+            )
+        } else {
+            row_text(
+                crate::ui::account_picker::tr("Account entry password", "Пароль на вход в аккаунт"),
+                crate::ui::account_picker::tr(
+                    "Sign in to an account to set a local password for it",
+                    "Войдите в аккаунт, чтобы установить для него отдельный пароль",
+                ),
+                div().into_any_element(),
+                cx,
+            )
+        };
+        card(cx)
+            .child(pw_row)
             .child(row("Save watch history", "Kept on this computer, and in your YouTube history when connected in General", switch("he2", s.history_enabled, |s, v| s.history_enabled = v, cx), cx))
             .child(row("Save search history", "", switch("se", s.search_history_enabled, |s, v| s.search_history_enabled = v, cx), cx))
             .child(row("Clear search history", "", pill("csh", Some("trash-2"), "Clear", cx).on_click(|_, _, cx| {

@@ -95,6 +95,17 @@ pub fn stored_account() -> Option<Account> {
     state().lock().as_ref().and_then(|s| s.account.clone())
 }
 
+/// Stable per-account key used for local per-account password locks.
+pub fn account_lock_key(account: &Account) -> String {
+    if let Some(h) = account.handle.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        format!("handle:{}", h.to_lowercase())
+    } else if !account.name.trim().is_empty() {
+        format!("name:{}", account.name.trim().to_lowercase())
+    } else {
+        "default".to_string()
+    }
+}
+
 pub fn signed_in() -> bool {
     !crate::incognito::active() && has_stored_account()
 }
