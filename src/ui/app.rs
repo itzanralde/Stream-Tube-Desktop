@@ -2023,10 +2023,14 @@ impl AppView {
                 let idx = *index;
                 if store::verify_account_password_for(&key, input) {
                     self.dialog = None;
-                    if let Some(acc) = crate::api::auth::switch_to(idx) {
-                        toast(cx, tf!("Switched to {0}", acc.name));
-                        after_account_change(cx);
-                    }
+                    // deferred: after_account_change updates this same AppView, which
+                    // is being updated right now (re-entrant update would panic)
+                    cx.defer(move |cx| {
+                        if let Some(acc) = crate::api::auth::switch_to(idx) {
+                            toast(cx, tf!("Switched to {0}", acc.name));
+                            after_account_change(cx);
+                        }
+                    });
                 } else {
                     input.clear();
                     *error = Some(tr("Incorrect password", "Неверный пароль"));
