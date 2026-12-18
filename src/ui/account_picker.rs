@@ -734,7 +734,7 @@ impl Render for AccountPicker {
                                     .rounded_xl()
                                     .bg(hsla(0., 0., 0., 0.45))
                                     .border_1()
-                                    .border_color(if self.pin_error { rgb(0xFF5252) } else { hsla(0., 0., 1., 0.28) })
+                                    .border_color(if self.pin_error { rgb(0xFF5252).into() } else { hsla(0., 0., 1., 0.28) })
                                     .flex()
                                     .items_center()
                                     .min_h(px(40.))

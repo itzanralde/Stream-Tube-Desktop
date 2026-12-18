@@ -4978,7 +4978,7 @@ impl AppView {
                             .rounded_lg()
                             .bg(p.bg)
                             .border_1()
-                            .border_color(if error.is_some() { rgb(0xcc0000) } else { p.border })
+                            .border_color(if error.is_some() { rgb(0xcc0000).into() } else { p.border })
                             .flex()
                             .items_center()
                             .min_h(px(38.))
