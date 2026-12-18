@@ -753,6 +753,15 @@ impl SettingsPage {
         let scale_refs: Vec<(f32, &str)> = scale_options.iter().map(|(v, l)| (*v, l.as_str())).collect();
         card(cx)
             .child(row_text(t("YouTube account"), &account_desc, account_ctl, cx))
+            .child(row_text(
+                crate::ui::account_picker::tr("Account picker on startup", "Выбор аккаунта при запуске"),
+                crate::ui::account_picker::tr(
+                    "Show the YouTube TV-style profile screen before opening Home",
+                    "Показывать экран выбора профиля перед открытием главной страницы",
+                ),
+                switch("aps", s.account_picker_on_start, |s, v| s.account_picker_on_start = v, cx),
+                cx,
+            ))
             .child({
                 let (desc, ctl) = if incognito {
                     let desc = match crate::api::web::stored_account_name().filter(|_| crate::api::web::has_stored_session()) {
@@ -1288,7 +1297,35 @@ impl SettingsPage {
 
     fn privacy(&self, cx: &mut Context<Self>) -> Div {
         let s = store::settings_snapshot();
+        let has_pw = store::has_account_password();
+        let pw_ctl = if has_pw {
+            div()
+                .flex()
+                .gap_2()
+                .child(
+                    pill("pw-change", Some("lock"), crate::ui::account_picker::tr("Change", "Изменить"), cx)
+                        .on_click(|_, window, cx| crate::ui::app::open_password_lock(crate::ui::app::PasswordLockAction::Change, window, cx)),
+                )
+                .child(
+                    pill("pw-remove", Some("trash-2"), crate::ui::account_picker::tr("Remove", "Удалить"), cx)
+                        .on_click(|_, window, cx| crate::ui::app::open_password_lock(crate::ui::app::PasswordLockAction::Remove, window, cx)),
+                )
+                .into_any_element()
+        } else {
+            pill("pw-set", Some("lock"), crate::ui::account_picker::tr("Set password", "Установить пароль"), cx)
+                .on_click(|_, window, cx| crate::ui::app::open_password_lock(crate::ui::app::PasswordLockAction::Set, window, cx))
+                .into_any_element()
+        };
         card(cx)
+            .child(row_text(
+                crate::ui::account_picker::tr("Account entry password", "Пароль на вход в аккаунт"),
+                crate::ui::account_picker::tr(
+                    "Require a local password when entering an account from the profile screen",
+                    "Запрашивать локальный пароль при входе в аккаунт, чтобы защитить рекомендации",
+                ),
+                pw_ctl,
+                cx,
+            ))
             .child(row("Save watch history", "Kept on this computer, and in your YouTube history when connected in General", switch("he2", s.history_enabled, |s, v| s.history_enabled = v, cx), cx))
             .child(row("Save search history", "", switch("se", s.search_history_enabled, |s, v| s.search_history_enabled = v, cx), cx))
             .child(row("Clear search history", "", pill("csh", Some("trash-2"), "Clear", cx).on_click(|_, _, cx| {

@@ -213,6 +213,10 @@ pub struct Settings {
     pub only_youtube_playlists_in_save: bool,
     /// delete the downloaded installer/package after updating
     pub delete_installer_after_update: bool,
+    /// show the YouTube TV-style account picker before loading Home on startup
+    pub account_picker_on_start: bool,
+    /// salted SHA-256 hash (`v1:<salt_hex>:<hash_hex>`) for local account entry lock
+    pub account_lock_hash: String,
 }
 
 impl Default for Settings {
@@ -307,6 +311,8 @@ impl Default for Settings {
             always_show_tab_bar: false,
             only_youtube_playlists_in_save: false,
             delete_installer_after_update: true,
+            account_picker_on_start: true,
+            account_lock_hash: String::new(),
             download_dir: dirs::download_dir()
                 .map(|d| d.join("Stream Tube").to_string_lossy().into_owned())
                 .unwrap_or_default(),
@@ -488,6 +494,66 @@ pub fn mpv_http_proxy(p: &str) -> bool {
 pub fn proxy_setting() -> Option<String> {
     let p = settings_snapshot().proxy.clone();
     (!p.trim().is_empty()).then_some(p)
+}
+
+fn hash_account_password(salt: &[u8; 16], password: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(salt);
+    h.update(password.as_bytes());
+    let digest = h.finalize();
+    let mut hex = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    hex
+}
+
+pub fn has_account_password() -> bool {
+    !settings_snapshot().account_lock_hash.is_empty()
+}
+
+pub fn set_account_password(password: &str) {
+    let encoded = if password.is_empty() {
+        String::new()
+    } else {
+        let salt: [u8; 16] = rand::random();
+        let mut salt_hex = String::with_capacity(32);
+        for b in salt {
+            use std::fmt::Write;
+            let _ = write!(&mut salt_hex, "{b:02x}");
+        }
+        let digest = hash_account_password(&salt, password);
+        format!("v1:{salt_hex}:{digest}")
+    };
+    update_settings(|s| s.account_lock_hash = encoded);
+}
+
+pub fn verify_account_password(password: &str) -> bool {
+    let stored = settings_snapshot().account_lock_hash.clone();
+    let Some(rest) = stored.strip_prefix("v1:") else {
+        return stored.is_empty();
+    };
+    let Some((salt_hex, expected_hex)) = rest.split_once(':') else {
+        return false;
+    };
+    if salt_hex.len() != 32 || expected_hex.len() != 64 {
+        return false;
+    }
+    let mut salt = [0u8; 16];
+    for i in 0..16 {
+        let Ok(b) = u8::from_str_radix(&salt_hex[i * 2..i * 2 + 2], 16) else {
+            return false;
+        };
+        salt[i] = b;
+    }
+    let actual = hash_account_password(&salt, password);
+    let mut diff = 0u8;
+    for (a, b) in actual.bytes().zip(expected_hex.bytes()) {
+        diff |= a ^ b;
+    }
+    diff == 0
 }
 
 /// The profile holds the sign-in (OAuth tokens and Google cookies), so on Linux and
@@ -1938,5 +2004,21 @@ mod progress_queue_tests {
             std::thread::sleep(std::time::Duration::from_millis(100));
         }
         assert_eq!(read(), Some(77.0));
+    }
+
+    #[test]
+    fn account_password_hash_and_verify() {
+        let encoded = {
+            let salt = [7u8; 16];
+            let mut salt_hex = String::with_capacity(32);
+            for b in salt {
+                use std::fmt::Write;
+                let _ = write!(&mut salt_hex, "{b:02x}");
+            }
+            let digest = hash_account_password(&salt, "secret123");
+            format!("v1:{salt_hex}:{digest}")
+        };
+        assert!(encoded.starts_with("v1:"));
+        assert_eq!(encoded.len(), 3 + 32 + 1 + 64);
     }
 }

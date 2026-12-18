@@ -557,6 +557,20 @@ fn menu_belongs_to(window: &Window, cx: &App) -> bool {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PasswordLockAction {
+    Set,
+    Change,
+    Remove,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PasswordLockStep {
+    SetNew,
+    VerifyOldForChange,
+    VerifyOldForRemove,
+}
+
 pub enum Dialog {
     SignIn,
     /// signing in to youtube.com in a browser, so watches reach the account
@@ -564,6 +578,7 @@ pub enum Dialog {
     SaveToPlaylist(VideoItem),
     TextPrompt { title: String, placeholder: String, on_submit: Arc<dyn Fn(String, &mut Window, &mut App)> },
     Confirm { title: String, body: String, confirm: String, on_confirm: Arc<dyn Fn(&mut Window, &mut App)> },
+    PasswordLock { step: PasswordLockStep, input: String, error: Option<&'static str> },
     /// a newer version is on GitHub
     Update,
 }
@@ -667,6 +682,7 @@ fn open_account_menu(pos: Point<Pixels>, window: &mut Window, cx: &mut App) {
     let items = vec![
         MenuItem::new("circle-user", label, |_, _| {}),
         MenuItem::new("users", t("Switch account"), move |window, cx| open_account_switcher(pos, window, cx)).submenu(),
+        MenuItem::new("tv", crate::ui::account_picker::tr("Profile screen", "Выбор профиля"), |window, cx| open_profile_picker(window, cx)),
         MenuItem::new("square-user", t("Your channel"), move |_, cx| {
             let Some(h) = handle.clone() else {
                 toast(cx, t("Channel handle unknown"));
@@ -818,6 +834,8 @@ pub fn open_dialog(d: Dialog, window: &mut Window, cx: &mut App) {
                 a.dialog_input.update(cx, |input, cx| input.set_placeholder(t(placeholder).to_string(), window, cx));
                 let fh = a.dialog_input.read(cx).focus_handle(cx);
                 window.focus(&fh, cx);
+            } else if matches!(d, Dialog::PasswordLock { .. }) {
+                window.focus(&a.focus, cx);
             }
             a.dialog = Some(d);
             cx.notify();
@@ -839,6 +857,37 @@ pub fn confirm(title: &str, body: &str, confirm: &str, window: &mut Window, cx: 
         window,
         cx,
     );
+}
+
+pub fn open_password_lock(action: PasswordLockAction, window: &mut Window, cx: &mut App) {
+    let step = match action {
+        PasswordLockAction::Set => PasswordLockStep::SetNew,
+        PasswordLockAction::Change => PasswordLockStep::VerifyOldForChange,
+        PasswordLockAction::Remove => PasswordLockStep::VerifyOldForRemove,
+    };
+    open_dialog(
+        Dialog::PasswordLock {
+            step,
+            input: String::new(),
+            error: None,
+        },
+        window,
+        cx,
+    );
+}
+
+pub fn open_profile_picker(window: &mut Window, cx: &mut App) {
+    if let Some(app) = cx.try_global::<AppHandle>().and_then(|h| h.0.upgrade()) {
+        app.update(cx, |a, cx| a.show_account_picker(window, cx));
+    }
+}
+
+struct EmptyPage;
+
+impl Render for EmptyPage {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        div().size_full()
+    }
 }
 
 // ───────────────────────── AppView ─────────────────────────
@@ -1426,6 +1475,9 @@ pub struct AppView {
     sidebar_cache: Option<SidebarData>,
     last_bounds_save: std::time::Instant,
     dialog: Option<Dialog>,
+    account_picker: Option<Entity<super::account_picker::AccountPicker>>,
+    picker_sub: Option<Subscription>,
+    unlock_picker_pending: bool,
     /// the signed-in account's playlists for the Save dialog (None while loading)
     yt_playlists: Option<Vec<PlaylistItem>>,
     yt_playlist_session: Option<std::sync::Arc<()>>,
@@ -1733,13 +1785,18 @@ impl AppView {
         cx.set_global(crate::ui::slot::PageClip::default());
         // a YouTube link passed on the command line opens directly
         let arg_route = route_from_link(&std::env::args().nth(1).unwrap_or_default());
+        let show_picker = arg_route.is_none() && store::settings_snapshot().account_picker_on_start;
         let start = arg_route.unwrap_or_else(|| match store::settings_snapshot().start_page.as_str() {
             "subscriptions" => Route::Subscriptions,
             "history" => Route::History,
             _ => Route::Home,
         });
         crate::perf::mark("app shell");
-        let page = build_page(&start, window, cx);
+        let page: AnyView = if show_picker {
+            AnyView::from(cx.new(|_| EmptyPage))
+        } else {
+            build_page(&start, window, cx)
+        };
         super::history::refresh_current(cx, false);
         cx.spawn(async move |this, cx| loop {
             cx.background_executor().timer(super::history::REFRESH_INTERVAL).await;
@@ -1754,7 +1811,16 @@ impl AppView {
             search.update(cx, |st, cx| st.set_value(q, window, cx));
         }
         let focus = cx.focus_handle();
-        window.focus(&focus, cx);
+        let (account_picker, picker_sub) = if show_picker {
+            let picker = cx.new(|cx| super::account_picker::AccountPicker::new(window, cx));
+            let sub = cx.subscribe_in(&picker, window, |this: &mut Self, _, ev: &super::account_picker::PickerOutcome, window, cx| {
+                this.handle_picker_outcome(*ev, window, cx);
+            });
+            (Some(picker), Some(sub))
+        } else {
+            window.focus(&focus, cx);
+            (None, None)
+        };
         // keep the local subscription list (sidebar, local feed) in step with the
         // account: immediately when it's empty, otherwise once a day
         if crate::api::auth::signed_in() {
@@ -1818,6 +1884,9 @@ impl AppView {
             sidebar_cache: None,
             last_bounds_save: std::time::Instant::now(),
             dialog: None,
+            account_picker,
+            picker_sub,
+            unlock_picker_pending: false,
             yt_playlists: None,
             yt_playlist_session: None,
             favorite_membership: None,
@@ -1835,6 +1904,97 @@ impl AppView {
             dl_panel: false,
             space_down: false,
             _subs: subs,
+        }
+    }
+
+    fn show_account_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.stop_shared_video(cx);
+        self.page = AnyView::from(cx.new(|_| EmptyPage));
+        let picker = cx.new(|cx| super::account_picker::AccountPicker::new(window, cx));
+        let sub = cx.subscribe_in(&picker, window, |this: &mut Self, _, ev: &super::account_picker::PickerOutcome, window, cx| {
+            this.handle_picker_outcome(*ev, window, cx);
+        });
+        self.account_picker = Some(picker);
+        self.picker_sub = Some(sub);
+        self.unlock_picker_pending = false;
+        cx.notify();
+    }
+
+    fn handle_picker_outcome(&mut self, outcome: super::account_picker::PickerOutcome, window: &mut Window, cx: &mut Context<Self>) {
+        use super::account_picker::PickerOutcome;
+        match outcome {
+            PickerOutcome::EnterActive => {
+                crate::incognito::set(false);
+                self.unlock_account_picker(window, cx);
+            }
+            PickerOutcome::SwitchOther(idx) => {
+                crate::api::auth::switch_to(idx);
+                self.unlock_account_picker(window, cx);
+            }
+            PickerOutcome::Guest => {
+                crate::incognito::set(true);
+                self.unlock_account_picker(window, cx);
+            }
+            PickerOutcome::AddAccount => {
+                self.start_sign_in(cx);
+            }
+        }
+    }
+
+    fn unlock_account_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.account_picker = None;
+        self.picker_sub = None;
+        self.unlock_picker_pending = false;
+        crate::ui::slot::clear_slot(cx);
+        self.page = build_page(&self.route, window, cx);
+        window.set_window_title(&format!("{} - Stream Tube", self.route.title()));
+        window.focus(&self.focus, cx);
+        super::history::refresh_current(cx, false);
+        cx.notify();
+    }
+
+    fn submit_password_lock(&mut self, cx: &mut Context<Self>) {
+        use crate::ui::account_picker::tr;
+        let Some(Dialog::PasswordLock { step, input, error }) = &mut self.dialog else {
+            return;
+        };
+        match step {
+            PasswordLockStep::SetNew => {
+                let pw = input.trim().to_string();
+                if pw.len() < 3 {
+                    *error = Some(tr("Use at least 3 characters", "Минимум 3 символа"));
+                    cx.notify();
+                    return;
+                }
+                store::set_account_password(&pw);
+                self.dialog = None;
+                self.rebuild_page = matches!(self.route, Route::Settings);
+                toast(cx, tr("Account password set", "Пароль для входа в аккаунт установлен"));
+                cx.notify();
+            }
+            PasswordLockStep::VerifyOldForChange => {
+                if store::verify_account_password(input) {
+                    *step = PasswordLockStep::SetNew;
+                    input.clear();
+                    *error = None;
+                } else {
+                    input.clear();
+                    *error = Some(tr("Incorrect current password", "Неверный текущий пароль"));
+                }
+                cx.notify();
+            }
+            PasswordLockStep::VerifyOldForRemove => {
+                if store::verify_account_password(input) {
+                    store::set_account_password("");
+                    self.dialog = None;
+                    self.rebuild_page = matches!(self.route, Route::Settings);
+                    toast(cx, tr("Account password removed", "Пароль снят"));
+                } else {
+                    input.clear();
+                    *error = Some(tr("Incorrect current password", "Неверный текущий пароль"));
+                }
+                cx.notify();
+            }
         }
     }
 
@@ -1921,7 +2081,11 @@ impl AppView {
                                 let acc = grant.activate();
                                 t.dialog = None;
                                 t.login.code = None;
-                                t.reload_page = true;
+                                if t.account_picker.is_some() {
+                                    t.unlock_picker_pending = true;
+                                } else {
+                                    t.reload_page = true;
+                                }
                                 toast(cx, tf!("Signed in as {0}", acc.name));
                                 cx.notify();
                                 true
@@ -3280,6 +3444,34 @@ impl AppView {
     }
 
     fn on_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(Dialog::PasswordLock { input, error, .. }) = &mut self.dialog {
+            let key = ev.keystroke.key.as_str();
+            match key {
+                "escape" => {
+                    self.dialog = None;
+                    cx.notify();
+                }
+                "enter" => self.submit_password_lock(cx),
+                "backspace" => {
+                    input.pop();
+                    *error = None;
+                    cx.notify();
+                }
+                _ => {
+                    if !ev.keystroke.modifiers.control && !ev.keystroke.modifiers.alt && !ev.keystroke.modifiers.platform {
+                        if let Some(ch) = &ev.keystroke.key_char {
+                            if !ch.chars().any(|c| c.is_control()) && input.chars().count() < 64 {
+                                input.push_str(ch);
+                                *error = None;
+                                cx.notify();
+                            }
+                        }
+                    }
+                }
+            }
+            cx.stop_propagation();
+            return;
+        }
         let search_focused = self.search.read(cx).focus_handle(cx).is_focused(window);
         let dialog_focused = self.dialog_input.read(cx).focus_handle(cx).is_focused(window);
         let k = shortcut_key(&ev.keystroke.key);
@@ -4752,6 +4944,71 @@ impl AppView {
                     ),
                 )
                 .into_any_element(),
+            Dialog::PasswordLock { step, input, error } => {
+                use crate::ui::account_picker::tr;
+                let (title, placeholder, action_label) = match step {
+                    PasswordLockStep::SetNew => (
+                        tr("Set account password", "Новый пароль на аккаунт"),
+                        tr("Enter new password", "Введите новый пароль"),
+                        tr("Save", "Сохранить"),
+                    ),
+                    PasswordLockStep::VerifyOldForChange => (
+                        tr("Change account password", "Смена пароля"),
+                        tr("Enter current password", "Введите текущий пароль"),
+                        tr("Continue", "Далее"),
+                    ),
+                    PasswordLockStep::VerifyOldForRemove => (
+                        tr("Remove account password", "Снятие пароля"),
+                        tr("Enter current password", "Введите текущий пароль"),
+                        tr("Remove", "Удалить"),
+                    ),
+                };
+                let dots = "•".repeat(input.chars().count());
+                let is_empty = input.is_empty();
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_4()
+                    .child(div().text_base().font_weight(FontWeight::SEMIBOLD).text_color(p.text).child(title))
+                    .child(
+                        div()
+                            .w_full()
+                            .px_3()
+                            .py_2p5()
+                            .rounded_lg()
+                            .bg(p.bg)
+                            .border_1()
+                            .border_color(if error.is_some() { rgb(0xcc0000) } else { p.border })
+                            .flex()
+                            .items_center()
+                            .min_h(px(38.))
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .text_color(if is_empty { p.text3 } else { p.text })
+                                    .child(if is_empty { placeholder.to_string() } else { dots }),
+                            )
+                            .child(div().w(px(2.)).h(px(16.)).ml_0p5().bg(p.accent)),
+                    )
+                    .when_some(*error, |d, msg| d.child(div().text_xs().text_color(rgb(0xff6b6b)).child(msg)))
+                    .child(
+                        div()
+                            .flex()
+                            .justify_end()
+                            .gap_2()
+                            .child(pill("pw-dlg-cancel", None, "Cancel", cx).on_click(cx.listener(|this, _, _, cx| {
+                                this.dialog = None;
+                                cx.notify();
+                            })))
+                            .child(
+                                pill("pw-dlg-ok", None, action_label, cx)
+                                    .bg(p.link)
+                                    .text_color(white())
+                                    .on_click(cx.listener(|this, _, _, cx| this.submit_password_lock(cx))),
+                            ),
+                    )
+                    .into_any_element()
+            }
         };
         Some(
             deferred(
@@ -4879,7 +5136,9 @@ impl Render for AppView {
             static FIRST: std::sync::Once = std::sync::Once::new();
             FIRST.call_once(|| crate::perf::mark("first frame"));
         }
-        if std::mem::take(&mut self.rebuild_page) {
+        if std::mem::take(&mut self.unlock_picker_pending) {
+            self.unlock_account_picker(window, cx);
+        } else if std::mem::take(&mut self.rebuild_page) {
             crate::ui::slot::clear_slot(cx);
             self.page = build_page(&self.route, window, cx);
             window.set_window_title(&format!("{} - Stream Tube", self.route.title()));
@@ -4947,6 +5206,12 @@ impl Render for AppView {
             );
         if !is_shorts {
             crate::player::shorts_preload::clear();
+        }
+        if let Some(picker) = &self.account_picker {
+            return root
+                .child(picker.clone())
+                .children(self.render_dialog(cx))
+                .child(deferred(self.render_toasts(cx)).with_priority(5));
         }
         let page_id = self.page.entity_id();
         let clip = cx.global::<crate::ui::slot::PageClip>().0.clone();

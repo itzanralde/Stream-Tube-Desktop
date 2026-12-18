@@ -1,3 +1,4 @@
+pub mod account_picker;
 pub mod app;
 pub mod app_icon;
 pub mod cards;
