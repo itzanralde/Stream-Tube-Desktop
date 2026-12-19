@@ -679,7 +679,10 @@ pub fn set_incognito(on: bool, cx: &mut App) {
             .filter(|w| Some(*w) != pip)
             .or_else(|| cx.windows().into_iter().find(|w| Some(*w) != pip));
         if let Some(main) = main {
-            let _ = main.update(cx, |_, window, cx| open_profile_picker(window, cx));
+            cx.set_global(OpenMenu(None));
+            cx.defer(move |cx| {
+                let _ = main.update(cx, |_, window, cx| open_profile_picker(window, cx));
+            });
             return;
         }
     }
@@ -1958,6 +1961,8 @@ impl AppView {
     }
 
     fn show_account_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        cx.set_global(OpenMenu(None));
+        self.dialog = None;
         self.stop_shared_video(cx);
         self.page = AnyView::from(cx.new(|_| EmptyPage));
         let picker = cx.new(|cx| super::account_picker::AccountPicker::new(window, cx));
@@ -5303,8 +5308,19 @@ impl Render for AppView {
             crate::player::shorts_preload::clear();
         }
         if let Some(picker) = &self.account_picker {
+            let top_controls = div()
+                .absolute()
+                .top_0()
+                .left_0()
+                .right_0()
+                .h(px(40.))
+                .flex()
+                .items_center()
+                .child(window_drag_gap("picker-drag").h(px(40.)).flex_1())
+                .child(picker_window_controls(window.is_maximized()));
             return root
                 .child(div().flex_1().size_full().child(picker.clone()))
+                .child(top_controls)
                 .children(self.render_dialog(cx))
                 .child(deferred(self.render_toasts(cx)).with_priority(5));
         }
@@ -5566,6 +5582,52 @@ fn window_controls(maximized: bool, cx: &App) -> impl IntoElement {
         .child(btn("win-min", "minus", WindowControlArea::Min, false))
         .child(btn("win-max", if maximized { "copy" } else { "square" }, WindowControlArea::Max, false))
         .child(btn("win-close", "x", WindowControlArea::Close, true))
+}
+
+/// Minimize / restore (maximize) / close buttons styled for the dark crimson Account Picker.
+fn picker_window_controls(maximized: bool) -> impl IntoElement {
+    let btn = |id: &'static str, icon_name: &'static str, area: WindowControlArea, close: bool| {
+        div()
+            .id(id)
+            .flex()
+            .flex_none()
+            .items_center()
+            .justify_center()
+            .w(px(46.))
+            .h(px(40.))
+            .relative()
+            .text_color(white())
+            .window_control_area(area)
+            .child(control_rect(area))
+            .when(close, |d| d.hover(|s| s.bg(rgb(0xc42b1c)).text_color(white())))
+            .when(!close, |d| d.hover(|s| s.bg(hsla(0., 0., 1., 0.16))))
+            .child(icon(icon_name).size_4().text_color(white()))
+            .on_click(move |_, window, cx| {
+                cx.stop_propagation();
+                match area {
+                    WindowControlArea::Min => {
+                        if !hide_to_tray(window) {
+                            window.minimize_window();
+                        }
+                    }
+                    WindowControlArea::Max => toggle_maximize(window),
+                    WindowControlArea::Close => {
+                        crate::save_window_bounds(window, cx);
+                        if !hide_to_tray(window) {
+                            window.remove_window();
+                        }
+                    }
+                    WindowControlArea::Drag => {}
+                }
+            })
+    };
+    div()
+        .flex()
+        .h(px(40.))
+        .self_start()
+        .child(btn("picker-win-min", "minus", WindowControlArea::Min, false))
+        .child(btn("picker-win-max", if maximized { "copy" } else { "square" }, WindowControlArea::Max, false))
+        .child(btn("picker-win-close", "x", WindowControlArea::Close, true))
 }
 
 fn build_page(route: &Route, window: &mut Window, cx: &mut App) -> AnyView {
