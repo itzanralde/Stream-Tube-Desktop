@@ -10,8 +10,8 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::{Arc, OnceLock};
 
-const FIRST_CHUNK: u64 = 1 << 20; // small first chunk: fast start and seeks
-const CHUNK: u64 = 8 << 20;
+const FIRST_CHUNK: u64 = 512 << 10; // smaller first chunk: fast start and seeks
+const CHUNK: u64 = 2 << 20; // smaller chunks avoid DPI throttling and mid-chunk stalls
 /// How long a freshly handed-out stream URL may answer 403 before it counts as refused.
 const FRESH_URL_WAIT: std::time::Duration = std::time::Duration::from_secs(6);
 
@@ -927,7 +927,7 @@ fn serve(mut conn: TcpStream) -> std::io::Result<()> {
         if pos <= chunk_end {
             // upstream ended early; retry from where we are (but don't spin forever)
             stalls += 1;
-            if stalls > 5 {
+            if stalls > 10 {
                 return Ok(());
             }
         }
@@ -965,7 +965,7 @@ static SEGMENT_CHAINS: Mutex<VecDeque<Vec<String>>> = Mutex::new(VecDeque::new()
 const OPENING_SEGMENTS: usize = 3;
 const OPENING_LIMIT: usize = 48 << 20;
 const OPENING_MAX_SLOTS: usize = 16;
-const OPENING_MAX_PENDING: usize = 6;
+const OPENING_MAX_PENDING: usize = 3;
 
 fn remember_segment_chain(chain: Vec<String>) {
     let mut chains = SEGMENT_CHAINS.lock();
@@ -1006,7 +1006,7 @@ fn prefetch_following(url: &str) {
         let mut found = Vec::new();
         for chain in chains.iter().rev() {
             if let Some(idx) = chain.iter().position(|u| u == url) {
-                for next in chain.iter().skip(idx + 1).take(2) {
+                for next in chain.iter().skip(idx + 1).take(1) {
                     found.push(next.clone());
                 }
                 break;

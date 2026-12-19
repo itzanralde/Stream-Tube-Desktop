@@ -556,7 +556,7 @@ impl Player {
             ("osc".into(), "no".into()),
             ("cache".into(), "yes".into()),
             ("cache-pause-initial".into(), "no".into()),
-            ("cache-pause-wait".into(), "3".into()),
+            ("cache-pause-wait".into(), "1.5".into()),
             ("demuxer-readahead-secs".into(), "90".into()),
             ("network-timeout".into(), "20".into()),
             ("user-agent".into(), ua.into()),

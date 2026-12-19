@@ -667,6 +667,22 @@ pub fn sign_out(cx: &mut App) {
 }
 
 pub fn set_incognito(on: bool, cx: &mut App) {
+    if !on
+        && crate::api::auth::has_stored_account()
+        && (store::settings_snapshot().account_picker_on_start
+            || crate::api::auth::stored_account()
+                .is_some_and(|a| store::has_account_password_for(&crate::api::auth::account_lock_key(&a))))
+    {
+        let pip = crate::ui::pip::handle(cx);
+        let main = cx
+            .active_window()
+            .filter(|w| Some(*w) != pip)
+            .or_else(|| cx.windows().into_iter().find(|w| Some(*w) != pip));
+        if let Some(main) = main {
+            let _ = main.update(cx, |_, window, cx| open_profile_picker(window, cx));
+            return;
+        }
+    }
     if let Some(app) = cx.try_global::<AppHandle>().and_then(|h| h.0.upgrade()) {
         app.update(cx, |a, cx| a.set_incognito_mode(on, cx));
     }
@@ -778,16 +794,8 @@ fn switch_account(index: usize, window: &mut Window, cx: &mut App) {
     after_account_change(cx);
 }
 
-/// What signing in does, minus the sign-in: the page, history and the local
-/// subscription list follow the newly active account.
-fn after_account_change(cx: &mut App) {
-    super::history::refresh_current(cx, false);
-    if let Some(app) = cx.try_global::<AppHandle>().and_then(|h| h.0.upgrade()) {
-        app.update(cx, |a, cx| {
-            a.reload_page = true;
-            cx.notify();
-        });
-    }
+/// Syncs search history and subscriptions for the active account in the background.
+fn sync_account_background(cx: &mut App) {
     cx.spawn(async move |cx| {
         let _ = blocking(crate::api::auth::sync_search_history).await;
         let res = blocking(crate::api::auth::sync_subscriptions).await;
@@ -796,7 +804,12 @@ fn after_account_change(cx: &mut App) {
                 store::kv_set("subs_synced_at", &crate::api::json::now().to_string());
                 if let Some(app) = cx.try_global::<AppHandle>().and_then(|h| h.0.upgrade()) {
                     app.update(cx, |a, cx| {
-                        a.reload_page = true;
+                        a.sidebar_cache = None;
+                        // Home was already rebuilt for the new account; only pages fed by
+                        // synced subscriptions need a second rebuild.
+                        if matches!(a.route, Route::Subscriptions | Route::Channels) {
+                            a.reload_page = true;
+                        }
                         cx.notify();
                     });
                 }
@@ -804,6 +817,20 @@ fn after_account_change(cx: &mut App) {
         });
     })
     .detach();
+}
+
+/// What signing in does, minus the sign-in: the page, history and the local
+/// subscription list follow the newly active account.
+fn after_account_change(cx: &mut App) {
+    super::history::refresh_current(cx, false);
+    if let Some(app) = cx.try_global::<AppHandle>().and_then(|h| h.0.upgrade()) {
+        app.update(cx, |a, cx| {
+            a.reload_page = true;
+            a.sidebar_cache = None;
+            cx.notify();
+        });
+    }
+    sync_account_background(cx);
 }
 
 pub fn open_save_dialog(v: VideoItem, window: &mut Window, cx: &mut App) {
@@ -1948,14 +1975,31 @@ impl AppView {
         match outcome {
             PickerOutcome::EnterActive => {
                 crate::incognito::set(false);
+                self.yt_playlists = None;
+                self.yt_playlist_session = None;
+                self.yt_saved.clear();
+                self.favorite_membership = None;
+                self.sidebar_cache = None;
                 self.unlock_account_picker(window, cx);
+                sync_account_background(cx);
             }
             PickerOutcome::SwitchOther(idx) => {
                 crate::api::auth::switch_to(idx);
+                self.yt_playlists = None;
+                self.yt_playlist_session = None;
+                self.yt_saved.clear();
+                self.favorite_membership = None;
+                self.sidebar_cache = None;
                 self.unlock_account_picker(window, cx);
+                sync_account_background(cx);
             }
             PickerOutcome::Guest => {
                 crate::incognito::set(true);
+                self.yt_playlists = None;
+                self.yt_playlist_session = None;
+                self.yt_saved.clear();
+                self.favorite_membership = None;
+                self.sidebar_cache = None;
                 self.unlock_account_picker(window, cx);
             }
             PickerOutcome::AddAccount => {

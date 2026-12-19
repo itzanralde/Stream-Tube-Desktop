@@ -729,6 +729,7 @@ fn save_account_subscriptions(record: &AccountSubscriptions) {
 /// current account doesn't follow go, unless they were followed locally before that
 /// account synced, and the record now lists `current`'s. `subscribed` is the local
 /// list as it stands before this sync.
+#[cfg_attr(not(test), allow(dead_code))]
 fn plan_account_switch(previous: Option<&AccountSubscriptions>, account: &str, current: &[String], subscribed: &dyn Fn(&str) -> bool) -> (Vec<String>, AccountSubscriptions) {
     let mut channels: Vec<String> = current.to_vec();
     let mut remove = Vec::new();
@@ -764,15 +765,21 @@ pub fn sync_subscriptions() -> Result<(usize, usize)> {
     let chans = subscribed_channels()?;
     let mut removed = 0;
     if let Some(key) = &key {
-        let ids: Vec<String> = chans.iter().map(|c| c.id.clone()).collect();
-        let (remove, record) = plan_account_switch(load_account_subscriptions().as_ref(), key, &ids, &|c| crate::store::is_subscribed(c));
+        let current_ids: std::collections::HashSet<&str> = chans.iter().map(|c| c.id.as_str()).collect();
+        for existing in crate::store::subscriptions() {
+            if !current_ids.contains(existing.channel_id.as_str()) {
+                crate::store::unsubscribe(&existing.channel_id);
+                removed += 1;
+            }
+        }
+        let record = AccountSubscriptions {
+            account: key.clone(),
+            channels: chans.iter().map(|c| c.id.clone()).collect(),
+            local: Vec::new(),
+        };
         if crate::perf::on() {
-            eprintln!("[subs] {} from the account, {} of the previous account's removed", ids.len(), remove.len());
+            eprintln!("[subs] {} from the account, {} of the previous account's removed", record.channels.len(), removed);
         }
-        for id in &remove {
-            crate::store::unsubscribe(id);
-        }
-        removed = remove.len();
         save_account_subscriptions(&record);
     }
     let mut added = 0;
