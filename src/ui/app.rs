@@ -5316,7 +5316,7 @@ impl Render for AppView {
                 .h(px(40.))
                 .flex()
                 .items_center()
-                .child(window_drag_gap("picker-drag").h(px(40.)).flex_1())
+                .child(drag_gap("picker-drag").h(px(40.)).flex_1())
                 .child(picker_window_controls(window.is_maximized()));
             return root
                 .child(div().flex_1().size_full().child(picker.clone()))
