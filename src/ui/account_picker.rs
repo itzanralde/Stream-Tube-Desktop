@@ -1,6 +1,9 @@
 //! YouTube Android TV-inspired account picker shown before loading Home.
 use crate::api::auth::{Account, account_lock_key, has_stored_account, other_accounts, stored_account};
-use crate::store::{has_account_password_for, verify_account_password_for};
+use crate::store::{
+    MAX_ACCOUNT_PASSWORD_LEN, has_account_password_for, password_lockout_remaining,
+    record_password_failure, reset_password_lockout, verify_account_password_for,
+};
 use crate::ui::*;
 
 pub fn tr(en: &'static str, ru: &'static str) -> &'static str {
@@ -17,6 +20,7 @@ pub enum PickerOutcome {
     SwitchOther(usize),
     Guest,
     AddAccount,
+    EasterEgg,
 }
 
 #[derive(Clone, Debug)]
@@ -50,6 +54,7 @@ pub struct AccountPicker {
     unlock_target: Option<UnlockTarget>,
     pin_input: String,
     pin_error: bool,
+    lockout_ticking: bool,
     focus: FocusHandle,
 }
 
@@ -65,8 +70,36 @@ impl AccountPicker {
             unlock_target: None,
             pin_input: String::new(),
             pin_error: false,
+            lockout_ticking: false,
             focus,
         }
+    }
+
+    fn ensure_lockout_timer(&mut self, cx: &mut Context<Self>) {
+        if self.lockout_ticking || password_lockout_remaining() <= 0 {
+            return;
+        }
+        self.lockout_ticking = true;
+        cx.spawn(async move |this, cx| loop {
+            cx.background_executor().timer(std::time::Duration::from_secs(1)).await;
+            let keep = this
+                .update(cx, |this, cx| {
+                    let rem = password_lockout_remaining();
+                    if rem > 0 && this.unlock_target.is_some() {
+                        cx.notify();
+                        true
+                    } else {
+                        this.lockout_ticking = false;
+                        cx.notify();
+                        false
+                    }
+                })
+                .unwrap_or(false);
+            if !keep {
+                break;
+            }
+        })
+        .detach();
     }
 
     pub fn focus_handle(&self) -> &FocusHandle {
@@ -98,6 +131,7 @@ impl AccountPicker {
             self.unlock_target = Some(target);
             self.pin_input.clear();
             self.pin_error = false;
+            self.ensure_lockout_timer(cx);
             cx.notify();
             return;
         }
@@ -111,8 +145,14 @@ impl AccountPicker {
         let Some(target) = self.unlock_target.clone() else {
             return;
         };
+        if password_lockout_remaining() > 0 {
+            self.ensure_lockout_timer(cx);
+            cx.notify();
+            return;
+        }
         let key = target.lock_key();
         if verify_account_password_for(&key, &self.pin_input) {
+            reset_password_lockout();
             self.unlock_target = None;
             self.pin_input.clear();
             self.pin_error = false;
@@ -121,8 +161,18 @@ impl AccountPicker {
                 UnlockTarget::Other { index, .. } => cx.emit(PickerOutcome::SwitchOther(index)),
             }
         } else {
-            self.pin_error = true;
+            let (fails, remaining) = record_password_failure();
             self.pin_input.clear();
+            if fails == 5 {
+                self.unlock_target = None;
+                self.pin_error = false;
+                cx.emit(PickerOutcome::EasterEgg);
+                return;
+            }
+            self.pin_error = true;
+            if remaining > 0 {
+                self.ensure_lockout_timer(cx);
+            }
             cx.notify();
         }
     }
@@ -130,6 +180,7 @@ impl AccountPicker {
     fn on_key(&mut self, ev: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
         let key = ev.keystroke.key.as_str();
         if self.unlock_target.is_some() {
+            let locked = password_lockout_remaining() > 0;
             match key {
                 "escape" => {
                     self.unlock_target = None;
@@ -137,23 +188,27 @@ impl AccountPicker {
                     self.pin_error = false;
                     cx.notify();
                 }
-                "enter" => self.submit_pin(cx),
-                "backspace" => {
+                "enter" if !locked => self.submit_pin(cx),
+                "backspace" if !locked => {
                     self.pin_input.pop();
                     self.pin_error = false;
                     cx.notify();
                 }
-                _ => {
+                _ if !locked => {
                     if !ev.keystroke.modifiers.control && !ev.keystroke.modifiers.alt && !ev.keystroke.modifiers.platform {
                         if let Some(ch) = &ev.keystroke.key_char {
-                            if !ch.chars().any(|c| c.is_control()) && self.pin_input.chars().count() < 64 {
-                                self.pin_input.push_str(ch);
+                            let cur = self.pin_input.chars().count();
+                            if cur < MAX_ACCOUNT_PASSWORD_LEN && !ch.chars().any(|c| c.is_control()) {
+                                let room = MAX_ACCOUNT_PASSWORD_LEN - cur;
+                                let take: String = ch.chars().take(room).collect();
+                                self.pin_input.push_str(&take);
                                 self.pin_error = false;
                                 cx.notify();
                             }
                         }
                     }
                 }
+                _ => {}
             }
             cx.stop_propagation();
             return;
@@ -228,6 +283,7 @@ fn render_avatar_circle(account: Option<&Account>, size_px: f32) -> Div {
     let name = account.map(|a| a.name.as_str()).filter(|s| !s.is_empty()).unwrap_or("Stream Tube");
     let initial = name.chars().next().unwrap_or('S').to_uppercase().to_string();
     let avatar_url = account.and_then(|a| a.avatar.as_ref()).filter(|u| !u.is_empty()).cloned();
+    let bg = if avatar_url.is_some() { rgb(0x18141A) } else { avatar_color(name) };
     let circle = div()
         .size(px(size_px))
         .rounded_full()
@@ -235,7 +291,7 @@ fn render_avatar_circle(account: Option<&Account>, size_px: f32) -> Div {
         .flex()
         .items_center()
         .justify_center()
-        .bg(avatar_color(name));
+        .bg(bg);
 
     if let Some(url) = avatar_url {
         circle.child(img(SharedString::from(url)).size_full().rounded_full().object_fit(ObjectFit::Cover))
@@ -786,6 +842,19 @@ impl Render for AccountPicker {
                 .unwrap_or_else(|| "Stream Tube".to_string());
             let dots = "•".repeat(self.pin_input.chars().count());
             let empty_pin = self.pin_input.is_empty();
+            let lockout_secs = password_lockout_remaining();
+            let locked = lockout_secs > 0;
+            let lockout_msg = if locked {
+                let mins = lockout_secs / 60;
+                let secs = lockout_secs % 60;
+                if crate::i18n::language() == crate::i18n::AppLanguage::Russian {
+                    Some(format!("Повторите через {mins:02}:{secs:02}"))
+                } else {
+                    Some(format!("Try again in {mins:02}:{secs:02}"))
+                }
+            } else {
+                None
+            };
 
             root = root.child(
                 div()
@@ -848,7 +917,16 @@ impl Render for AccountPicker {
                                     )
                                     .child(div().w(px(2.)).h(px(18.)).ml_0p5().bg(rgb(0xFF4F87))),
                             )
-                            .when(self.pin_error, |d| {
+                            .when(lockout_msg.is_some(), |d| {
+                                d.child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(0xFF9F68))
+                                        .child(lockout_msg.clone().unwrap_or_default()),
+                                )
+                            })
+                            .when(!locked && self.pin_error, |d| {
                                 d.child(
                                     div()
                                         .text_xs()
@@ -887,12 +965,11 @@ impl Render for AccountPicker {
                                             .px_5()
                                             .py_2()
                                             .rounded_full()
-                                            .bg(rgb(0xFF2E6E))
-                                            .hover(|s| s.bg(rgb(0xFF4F87)))
+                                            .bg(if locked { rgb(0x5B3544) } else { rgb(0xFF2E6E) })
+                                            .when(!locked, |d| d.hover(|s| s.bg(rgb(0xFF4F87))).cursor_pointer())
                                             .text_sm()
                                             .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(white())
-                                            .cursor_pointer()
+                                            .text_color(if locked { hsla(0., 0., 1., 0.55) } else { white() })
                                             .child(tr("Unlock", "Войти"))
                                             .on_click(cx.listener(|this, _, _, cx| this.submit_pin(cx))),
                                     ),

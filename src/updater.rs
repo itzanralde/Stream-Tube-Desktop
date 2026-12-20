@@ -165,41 +165,15 @@ fn set_status(st: Status, cx: &mut App) {
 /// Checks GitHub. `manual` reports "up to date" and errors; the startup check stays
 /// quiet unless there is something new (and not skipped).
 pub fn check_now(manual: bool, cx: &mut App) {
-    if matches!(cx.default_global::<Updates>().status, Status::Downloading(_, _)) || BUSY.swap(true, Ordering::SeqCst) {
-        return;
+    // Official auto-updates are disabled in custom builds so mods aren't overwritten.
+    set_status(Status::UpToDate, cx);
+    if manual {
+        toast(cx, tf!("Stream Tube {0} (mod)", current_version()));
     }
-    set_status(Status::Checking, cx);
-    cx.spawn(async move |cx| {
-        let res = blocking(check).await;
-        BUSY.store(false, Ordering::SeqCst);
-        let _ = cx.update(|cx| match res {
-            Ok(Some(rel)) => {
-                let skipped = store::kv_get("update_skip").as_deref() == Some(rel.tag.as_str());
-                set_status(Status::Available(rel.clone()), cx);
-                if manual || !skipped {
-                    show_dialog(cx);
-                }
-            }
-            Ok(None) => {
-                set_status(Status::UpToDate, cx);
-                if manual {
-                    toast(cx, tf!("Stream Tube {0} is the latest version", current_version()));
-                }
-            }
-            Err(e) => {
-                set_status(if manual { Status::Error(e.to_string()) } else { Status::Idle }, cx);
-                if manual {
-                    toast(cx, tf!("Could not check for updates: {0}", e));
-                }
-            }
-        });
-    })
-    .detach();
 }
 
-/// Startup check, a few seconds after launch. Also cleans up any previously
-/// downloaded installer if `delete_installer_after_update` is enabled.
-pub fn check_on_startup(cx: &mut App) {
+/// Startup check disabled in custom builds; still cleans up any leftover installer folder.
+pub fn check_on_startup(_cx: &mut App) {
     if store::settings_snapshot().delete_installer_after_update {
         let dir = store::data_dir().join("update");
         if dir.exists() {
@@ -208,14 +182,6 @@ pub fn check_on_startup(cx: &mut App) {
             });
         }
     }
-    if !store::settings_snapshot().check_updates {
-        return;
-    }
-    cx.spawn(async move |cx| {
-        cx.background_executor().timer(std::time::Duration::from_secs(6)).await;
-        let _ = cx.update(|cx| check_now(false, cx));
-    })
-    .detach();
 }
 
 fn show_dialog(cx: &mut App) {
@@ -232,71 +198,8 @@ pub fn skip(cx: &mut App) {
 
 /// Downloads the new version and starts installing it. On Windows the installer
 /// runs silently, replaces the app and opens it again.
-pub fn install(cx: &mut App) {
-    let rel = match &cx.default_global::<Updates>().status {
-        Status::Available(r) => r.clone(),
-        _ => return,
-    };
-    let Some(Asset { name, url, size, sha256 }) = rel.asset.clone().filter(|_| cfg!(windows)) else {
-        // no installer for this platform: the release page has the downloads
-        let _ = open::that(&rel.page);
-        return;
-    };
-    set_status(Status::Downloading(rel.clone(), 0.0), cx);
-    let progress = std::sync::Arc::new(parking_lot::Mutex::new(0.0f32));
-    let p2 = progress.clone();
-    let result: std::sync::Arc<parking_lot::Mutex<Option<Result<std::path::PathBuf>>>> = Default::default();
-    let r2 = result.clone();
-    std::thread::spawn(move || {
-        let res = (|| -> Result<std::path::PathBuf> {
-            // the app's own folder, not a predictable path in a shared temp folder
-            let dir = crate::store::data_dir().join("update");
-            let _ = std::fs::remove_dir_all(&dir);
-            std::fs::create_dir_all(&dir)?;
-            let path = dir.join(&name);
-            let mut f = std::fs::File::create(&path)?;
-            http::download_to(&url, &mut f, |done, total| {
-                let total = total.unwrap_or(size).max(1);
-                *p2.lock() = (done as f32 / total as f32).min(1.0);
-                true
-            })
-            .context("download failed")?;
-            drop(f);
-            if size > 0 && std::fs::metadata(&path)?.len() != size {
-                anyhow::bail!("the download is incomplete");
-            }
-            // the installer runs only if it is exactly the file GitHub has on the release
-            let Some(want) = sha256 else {
-                let _ = std::fs::remove_file(&path);
-                anyhow::bail!("GitHub gave no checksum for the installer. Download it from the releases page");
-            };
-            if file_sha256(&path)? != want {
-                let _ = std::fs::remove_file(&path);
-                anyhow::bail!("the download doesn't match the release's checksum");
-            }
-            Ok(path)
-        })();
-        *r2.lock() = Some(res);
-    });
-    cx.spawn(async move |cx| {
-        let res = loop {
-            cx.background_executor().timer(std::time::Duration::from_millis(250)).await;
-            if let Some(r) = result.lock().take() {
-                break r;
-            }
-            let p = *progress.lock();
-            let rel2 = rel.clone();
-            cx.update(|cx| set_status(Status::Downloading(rel2, p), cx));
-        };
-        cx.update(|cx| match res {
-            Ok(path) => run_installer(&path, rel, cx),
-            Err(e) => {
-                set_status(Status::Available(rel), cx);
-                toast(cx, tf!("Update failed: {0}", e));
-            }
-        });
-    })
-    .detach();
+pub fn install(_cx: &mut App) {
+    // Disabled in custom builds so official releases cannot overwrite local mods.
 }
 
 fn installer_command(path: &std::path::Path, executable: Option<&std::path::Path>) -> std::process::Command {

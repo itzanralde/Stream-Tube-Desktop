@@ -215,6 +215,8 @@ pub struct Settings {
     pub delete_installer_after_update: bool,
     /// show the YouTube TV-style account picker before loading Home on startup
     pub account_picker_on_start: bool,
+    /// allow Alt+Q to close the app and resume the current video on next launch
+    pub quick_close_hotkey: bool,
     /// deprecated global hash kept for backwards-compatible settings deserialization
     pub account_lock_hash: String,
     /// per-account salted SHA-256 hashes (`account_lock_key -> v1:<salt_hex>:<hash_hex>`)
@@ -301,7 +303,7 @@ impl Default for Settings {
             hide_button_on_cards: true,
             history_enabled: true,
             search_history_enabled: true,
-            check_updates: true,
+            check_updates: false,
             feed_source: "full".into(),
             feed_include_shorts: false,
             feed_include_live: true,
@@ -314,6 +316,7 @@ impl Default for Settings {
             only_youtube_playlists_in_save: false,
             delete_installer_after_update: true,
             account_picker_on_start: true,
+            quick_close_hotkey: true,
             account_lock_hash: String::new(),
             account_lock_hashes: std::collections::BTreeMap::new(),
             download_dir: dirs::download_dir()
@@ -511,6 +514,44 @@ fn hash_account_password(salt: &[u8; 16], password: &str) -> String {
         let _ = write!(&mut hex, "{b:02x}");
     }
     hex
+}
+
+pub const MAX_ACCOUNT_PASSWORD_LEN: usize = 12;
+
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
+pub struct PasswordLockout {
+    pub fails: u32,
+    pub locked_until: i64,
+}
+
+pub fn password_lockout() -> PasswordLockout {
+    kv_get("pw_lockout")
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+pub fn password_lockout_remaining() -> i64 {
+    (password_lockout().locked_until - crate::api::json::now()).max(0)
+}
+
+/// Records a failed password attempt and returns `(total_fails, lockout_secs_remaining)`.
+/// Every 3 wrong attempts locks input for `3m, 6m, 12m, ...`.
+pub fn record_password_failure() -> (u32, i64) {
+    let mut st = password_lockout();
+    st.fails = st.fails.saturating_add(1);
+    if st.fails % 3 == 0 {
+        let tier = (st.fails / 3).saturating_sub(1).min(8);
+        let secs = 180i64.saturating_mul(1i64 << tier);
+        st.locked_until = crate::api::json::now() + secs;
+    }
+    if let Ok(json) = serde_json::to_string(&st) {
+        kv_set("pw_lockout", &json);
+    }
+    (st.fails, (st.locked_until - crate::api::json::now()).max(0))
+}
+
+pub fn reset_password_lockout() {
+    kv_set("pw_lockout", "");
 }
 
 fn encode_account_password(password: &str) -> String {

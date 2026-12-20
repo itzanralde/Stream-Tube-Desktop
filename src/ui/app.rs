@@ -888,6 +888,11 @@ pub fn open_dialog(d: Dialog, window: &mut Window, cx: &mut App) {
                 window.focus(&fh, cx);
             } else if matches!(d, Dialog::PasswordLock { .. }) {
                 window.focus(&a.focus, cx);
+                if matches!(d, Dialog::PasswordLock { step: PasswordLockStep::VerifyForSwitch { .. }, .. })
+                    && store::password_lockout_remaining() > 0
+                {
+                    a.spawn_dialog_lockout_timer(cx);
+                }
             }
             a.dialog = Some(d);
             cx.notify();
@@ -1838,8 +1843,31 @@ impl AppView {
         cx.set_global(crate::ui::slot::PageClip::default());
         // a YouTube link passed on the command line opens directly
         let arg_route = route_from_link(&std::env::args().nth(1).unwrap_or_default());
+        // One-shot resume saved by Alt+Q quick close: read and delete immediately.
+        let resume_route = if arg_route.is_none() {
+            store::kv_get("quick_resume").and_then(|raw| {
+                if raw.trim().is_empty() {
+                    return None;
+                }
+                store::kv_set("quick_resume", "");
+                let v: serde_json::Value = serde_json::from_str(&raw).ok()?;
+                let id = v.get("id")?.as_str()?.trim();
+                if id.is_empty() {
+                    return None;
+                }
+                let playlist = v.get("playlist").and_then(|p| p.as_str()).map(str::to_string);
+                let time = v.get("time").and_then(|t| t.as_f64()).unwrap_or(0.0).max(0.0);
+                Some(Route::Watch {
+                    id: id.to_string(),
+                    playlist,
+                    start: Some(time),
+                })
+            })
+        } else {
+            None
+        };
         let show_picker = arg_route.is_none() && store::settings_snapshot().account_picker_on_start;
-        let start = arg_route.unwrap_or_else(|| match store::settings_snapshot().start_page.as_str() {
+        let start = arg_route.or(resume_route).unwrap_or_else(|| match store::settings_snapshot().start_page.as_str() {
             "subscriptions" => Route::Subscriptions,
             "history" => Route::History,
             _ => Route::Home,
@@ -2010,6 +2038,20 @@ impl AppView {
             PickerOutcome::AddAccount => {
                 self.start_sign_in(cx);
             }
+            PickerOutcome::EasterEgg => {
+                crate::incognito::set(true);
+                self.yt_playlists = None;
+                self.yt_playlist_session = None;
+                self.yt_saved.clear();
+                self.favorite_membership = None;
+                self.sidebar_cache = None;
+                self.route = Route::Watch {
+                    id: "dQw4w9WgXcQ".to_string(),
+                    playlist: None,
+                    start: Some(0.0),
+                };
+                self.unlock_account_picker(window, cx);
+            }
         }
     }
 
@@ -2023,6 +2065,38 @@ impl AppView {
         window.focus(&self.focus, cx);
         super::history::refresh_current(cx, false);
         cx.notify();
+    }
+
+    fn quick_close_and_save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Route::Watch { id, playlist, .. } = &self.route {
+            let time = player(cx).read(cx).time.max(0.0);
+            let saved = serde_json::json!({
+                "id": id,
+                "playlist": playlist,
+                "time": time,
+            });
+            store::kv_set("quick_resume", &saved.to_string());
+        }
+        crate::save_window_bounds(window, cx);
+        cx.quit();
+    }
+
+    fn spawn_dialog_lockout_timer(&self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| loop {
+            cx.background_executor().timer(std::time::Duration::from_secs(1)).await;
+            let keep = this
+                .update(cx, |this, cx| {
+                    let rem = store::password_lockout_remaining();
+                    let open = matches!(this.dialog, Some(Dialog::PasswordLock { .. }));
+                    cx.notify();
+                    open && rem > 0
+                })
+                .unwrap_or(false);
+            if !keep {
+                break;
+            }
+        })
+        .detach();
     }
 
     fn submit_password_lock(&mut self, cx: &mut Context<Self>) {
@@ -2040,6 +2114,7 @@ impl AppView {
                     return;
                 }
                 store::set_account_password_for(&key, &pw);
+                store::reset_password_lockout();
                 self.dialog = None;
                 self.rebuild_page = matches!(self.route, Route::Settings);
                 toast(cx, tr("Account password set", "Пароль для входа в аккаунт установлен"));
@@ -2047,6 +2122,7 @@ impl AppView {
             }
             PasswordLockStep::VerifyOldForChange => {
                 if store::verify_account_password_for(&key, input) {
+                    store::reset_password_lockout();
                     *step = PasswordLockStep::SetNew;
                     input.clear();
                     *error = None;
@@ -2058,6 +2134,7 @@ impl AppView {
             }
             PasswordLockStep::VerifyOldForRemove => {
                 if store::verify_account_password_for(&key, input) {
+                    store::reset_password_lockout();
                     store::set_account_password_for(&key, "");
                     self.dialog = None;
                     self.rebuild_page = matches!(self.route, Route::Settings);
@@ -2069,8 +2146,14 @@ impl AppView {
                 cx.notify();
             }
             PasswordLockStep::VerifyForSwitch { index, .. } => {
+                if store::password_lockout_remaining() > 0 {
+                    self.spawn_dialog_lockout_timer(cx);
+                    cx.notify();
+                    return;
+                }
                 let idx = *index;
                 if store::verify_account_password_for(&key, input) {
+                    store::reset_password_lockout();
                     self.dialog = None;
                     // deferred: after_account_change updates this same AppView, which
                     // is being updated right now (re-entrant update would panic)
@@ -2081,8 +2164,47 @@ impl AppView {
                         }
                     });
                 } else {
+                    let (fails, remaining) = store::record_password_failure();
                     input.clear();
+                    if fails == 5 {
+                        self.dialog = None;
+                        cx.defer(|cx| {
+                            if let Some(app) = cx.try_global::<AppHandle>().and_then(|h| h.0.upgrade()) {
+                                let pip = crate::ui::pip::handle(cx);
+                                let main = cx
+                                    .active_window()
+                                    .filter(|w| Some(*w) != pip)
+                                    .or_else(|| cx.windows().into_iter().find(|w| Some(*w) != pip));
+                                if let Some(main) = main {
+                                    let _ = main.update(cx, |_, window, cx| {
+                                        app.update(cx, |a, cx| {
+                                            crate::incognito::set(true);
+                                            a.yt_playlists = None;
+                                            a.yt_playlist_session = None;
+                                            a.yt_saved.clear();
+                                            a.favorite_membership = None;
+                                            a.sidebar_cache = None;
+                                            a.go(
+                                                Route::Watch {
+                                                    id: "dQw4w9WgXcQ".to_string(),
+                                                    playlist: None,
+                                                    start: Some(0.0),
+                                                },
+                                                window,
+                                                cx,
+                                            );
+                                        });
+                                    });
+                                }
+                            }
+                        });
+                        cx.notify();
+                        return;
+                    }
                     *error = Some(tr("Incorrect password", "Неверный пароль"));
+                    if remaining > 0 {
+                        self.spawn_dialog_lockout_timer(cx);
+                    }
                 }
                 cx.notify();
             }
@@ -3535,30 +3657,36 @@ impl AppView {
     }
 
     fn on_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(Dialog::PasswordLock { input, error, .. }) = &mut self.dialog {
+        if let Some(Dialog::PasswordLock { step, input, error, .. }) = &mut self.dialog {
+            let locked = matches!(step, PasswordLockStep::VerifyForSwitch { .. })
+                && store::password_lockout_remaining() > 0;
             let key = ev.keystroke.key.as_str();
             match key {
                 "escape" => {
                     self.dialog = None;
                     cx.notify();
                 }
-                "enter" => self.submit_password_lock(cx),
-                "backspace" => {
+                "enter" if !locked => self.submit_password_lock(cx),
+                "backspace" if !locked => {
                     input.pop();
                     *error = None;
                     cx.notify();
                 }
-                _ => {
+                _ if !locked => {
                     if !ev.keystroke.modifiers.control && !ev.keystroke.modifiers.alt && !ev.keystroke.modifiers.platform {
                         if let Some(ch) = &ev.keystroke.key_char {
-                            if !ch.chars().any(|c| c.is_control()) && input.chars().count() < 64 {
-                                input.push_str(ch);
+                            let cur = input.chars().count();
+                            if cur < store::MAX_ACCOUNT_PASSWORD_LEN && !ch.chars().any(|c| c.is_control()) {
+                                let room = store::MAX_ACCOUNT_PASSWORD_LEN - cur;
+                                let take: String = ch.chars().take(room).collect();
+                                input.push_str(&take);
                                 *error = None;
                                 cx.notify();
                             }
                         }
                     }
                 }
+                _ => {}
             }
             cx.stop_propagation();
             return;
@@ -3567,6 +3695,11 @@ impl AppView {
         let dialog_focused = self.dialog_input.read(cx).focus_handle(cx).is_focused(window);
         let k = shortcut_key(&ev.keystroke.key);
         let m = &ev.keystroke.modifiers;
+        if m.alt && !m.control && !m.platform && !m.shift && k == "q" && store::settings_snapshot().quick_close_hotkey {
+            self.quick_close_and_save(window, cx);
+            cx.stop_propagation();
+            return;
+        }
         if k == "f5" || (m.control && k == "r" && !search_focused && !dialog_focused) {
             self.refresh(window, cx);
             return;
@@ -4630,7 +4763,12 @@ impl AppView {
         menu_element(window, cx)
     }
 
-    fn render_update(&mut self, cx: &mut Context<Self>) -> AnyElement {
+    fn render_update(&mut self, _cx: &mut Context<Self>) -> AnyElement {
+        div().into_any_element()
+    }
+
+    #[allow(dead_code)]
+    fn render_update_disabled(&mut self, cx: &mut Context<Self>) -> AnyElement {
         use crate::updater::Status;
         let p = pal(cx);
         let Some(status) = cx.try_global::<crate::updater::Updates>().map(|u| u.status.clone()) else {
@@ -5090,7 +5228,28 @@ impl AppView {
                             )
                             .child(div().w(px(2.)).h(px(16.)).ml_0p5().bg(p.accent)),
                     )
-                    .when_some(*error, |d, msg| d.child(div().text_xs().text_color(rgb(0xff6b6b)).child(msg)))
+                    .when(
+                        matches!(step, PasswordLockStep::VerifyForSwitch { .. }) && store::password_lockout_remaining() > 0,
+                        |d| {
+                            let rem = store::password_lockout_remaining();
+                            let mins = rem / 60;
+                            let secs = rem % 60;
+                            let msg = if crate::i18n::language() == crate::i18n::AppLanguage::Russian {
+                                format!("Повторите через {mins:02}:{secs:02}")
+                            } else {
+                                format!("Try again in {mins:02}:{secs:02}")
+                            };
+                            d.child(div().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(rgb(0xff9f68)).child(msg))
+                        },
+                    )
+                    .when_some(
+                        if matches!(step, PasswordLockStep::VerifyForSwitch { .. }) && store::password_lockout_remaining() > 0 {
+                            None
+                        } else {
+                            *error
+                        },
+                        |d, msg| d.child(div().text_xs().text_color(rgb(0xff6b6b)).child(msg)),
+                    )
                     .child(
                         div()
                             .flex()
