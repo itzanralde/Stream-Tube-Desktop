@@ -940,6 +940,35 @@ pub fn open_profile_picker(window: &mut Window, cx: &mut App) {
     }
 }
 
+fn quick_resume_key_for_active_account() -> Option<String> {
+    if crate::incognito::active() || !crate::api::auth::has_stored_account() {
+        return None;
+    }
+    crate::api::auth::stored_account()
+        .map(|a| format!("quick_resume:{}", crate::api::auth::account_lock_key(&a)))
+}
+
+fn take_quick_resume_for_active_account() -> Option<Route> {
+    let kv_key = quick_resume_key_for_active_account()?;
+    let raw = store::kv_get(&kv_key)?;
+    if raw.trim().is_empty() {
+        return None;
+    }
+    store::kv_set(&kv_key, "");
+    let v: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    let id = v.get("id")?.as_str()?.trim();
+    if id.is_empty() {
+        return None;
+    }
+    let playlist = v.get("playlist").and_then(|p| p.as_str()).map(str::to_string);
+    let time = v.get("time").and_then(|t| t.as_f64()).unwrap_or(0.0).max(0.0);
+    Some(Route::Watch {
+        id: id.to_string(),
+        playlist,
+        start: Some(time),
+    })
+}
+
 struct EmptyPage;
 
 impl Render for EmptyPage {
@@ -1844,30 +1873,18 @@ impl AppView {
         cx.set_global(crate::ui::slot::PageClip::default());
         // a YouTube link passed on the command line opens directly
         let arg_route = route_from_link(&std::env::args().nth(1).unwrap_or_default());
-        // One-shot resume saved by Alt+Q quick close: read and delete immediately.
-        let resume_route = if arg_route.is_none() {
-            store::kv_get("quick_resume").and_then(|raw| {
-                if raw.trim().is_empty() {
-                    return None;
-                }
-                store::kv_set("quick_resume", "");
-                let v: serde_json::Value = serde_json::from_str(&raw).ok()?;
-                let id = v.get("id")?.as_str()?.trim();
-                if id.is_empty() {
-                    return None;
-                }
-                let playlist = v.get("playlist").and_then(|p| p.as_str()).map(str::to_string);
-                let time = v.get("time").and_then(|t| t.as_f64()).unwrap_or(0.0).max(0.0);
-                Some(Route::Watch {
-                    id: id.to_string(),
-                    playlist,
-                    start: Some(time),
-                })
-            })
+        // Drop any legacy global quick_resume key so old state cannot leak across accounts.
+        if store::kv_get("quick_resume").is_some_and(|s| !s.is_empty()) {
+            store::kv_set("quick_resume", "");
+        }
+        let show_picker = arg_route.is_none() && store::settings_snapshot().account_picker_on_start;
+        // Only consume per-account quick_resume immediately when bypassing the Account Picker;
+        // otherwise wait until the user picks and unlocks an account.
+        let resume_route = if arg_route.is_none() && !show_picker {
+            take_quick_resume_for_active_account()
         } else {
             None
         };
-        let show_picker = arg_route.is_none() && store::settings_snapshot().account_picker_on_start;
         let start = arg_route.or(resume_route).unwrap_or_else(|| match store::settings_snapshot().start_page.as_str() {
             "subscriptions" => Route::Subscriptions,
             "history" => Route::History,
@@ -2032,6 +2049,9 @@ impl AppView {
                 self.yt_saved.clear();
                 self.favorite_membership = None;
                 self.sidebar_cache = None;
+                if let Some(r) = take_quick_resume_for_active_account() {
+                    self.route = r;
+                }
                 self.unlock_account_picker(window, cx);
                 sync_account_background(cx);
             }
@@ -2042,6 +2062,11 @@ impl AppView {
                 self.yt_saved.clear();
                 self.favorite_membership = None;
                 self.sidebar_cache = None;
+                if let Some(r) = take_quick_resume_for_active_account() {
+                    self.route = r;
+                } else if matches!(self.route, Route::Watch { .. }) {
+                    self.route = Route::Home;
+                }
                 self.unlock_account_picker(window, cx);
                 sync_account_background(cx);
             }
@@ -2052,6 +2077,9 @@ impl AppView {
                 self.yt_saved.clear();
                 self.favorite_membership = None;
                 self.sidebar_cache = None;
+                if matches!(self.route, Route::Watch { .. }) {
+                    self.route = Route::Home;
+                }
                 self.unlock_account_picker(window, cx);
             }
             PickerOutcome::AddAccount => {
@@ -2074,13 +2102,15 @@ impl AppView {
 
     fn quick_close_and_save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Route::Watch { id, playlist, .. } = &self.route {
-            let time = player(cx).read(cx).time.max(0.0);
-            let saved = serde_json::json!({
-                "id": id,
-                "playlist": playlist,
-                "time": time,
-            });
-            store::kv_set("quick_resume", &saved.to_string());
+            if let Some(kv_key) = quick_resume_key_for_active_account() {
+                let time = player(cx).read(cx).time.max(0.0);
+                let saved = serde_json::json!({
+                    "id": id,
+                    "playlist": playlist,
+                    "time": time,
+                });
+                store::kv_set(&kv_key, &saved.to_string());
+            }
         }
         crate::save_window_bounds(window, cx);
         cx.quit();
