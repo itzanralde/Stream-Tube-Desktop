@@ -320,13 +320,13 @@ impl Render for HistoryPage {
                 cx.notify();
             })));
         }
-        let gen = store::generation();
+        let store_gen = store::generation();
         let weak = cx.entity().downgrade();
         let left_area: AnyElement = match self.tab {
             HistTab::Device => {
-                if self.cached_device_gen != gen || self.cached_device_q != q || self.cached_device_limit != self.limit {
+                if self.cached_device_gen != store_gen || self.cached_device_q != q || self.cached_device_limit != self.limit {
                     self.cached_device = std::sync::Arc::new(store::history_list(&q, self.limit));
-                    self.cached_device_gen = gen;
+                    self.cached_device_gen = store_gen;
                     self.cached_device_q = q.clone();
                     self.cached_device_limit = self.limit;
                 }
@@ -448,7 +448,7 @@ impl Render for HistoryPage {
                 }
             }
             HistTab::Searches => {
-                if self.cached_search_gen != gen || self.cached_search_q != q {
+                if self.cached_search_gen != store_gen || self.cached_search_q != q {
                     let ql = q.to_lowercase();
                     self.cached_searches = std::sync::Arc::new(
                         store::search_history("", 500)
@@ -456,7 +456,7 @@ impl Render for HistoryPage {
                             .filter(|s| ql.is_empty() || s.to_lowercase().contains(&ql))
                             .collect(),
                     );
-                    self.cached_search_gen = gen;
+                    self.cached_search_gen = store_gen;
                     self.cached_search_q = q.clone();
                 }
                 let items = self.cached_searches.clone();
