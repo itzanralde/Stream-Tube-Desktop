@@ -426,6 +426,17 @@ impl HomePage {
                     Ok((items, cont)) => {
                         if chip == 0 && !items.is_empty() {
                             save_home(&items);
+                            let initial_shorts: Vec<VideoItem> = items
+                                .iter()
+                                .filter_map(|i| match i {
+                                    Item::Video(v) if v.is_short => Some(v.clone()),
+                                    _ => None,
+                                })
+                                .take(4)
+                                .collect();
+                            if !initial_shorts.is_empty() {
+                                crate::player::shorts_preload::preload_initial(&initial_shorts);
+                            }
                         }
                         let mut pool = items;
                         let first = if chip == 0 { take_batch(&mut pool, FEED_BATCH) } else { std::mem::take(&mut pool) };

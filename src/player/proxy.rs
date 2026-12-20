@@ -1032,6 +1032,21 @@ fn prefetch_following(url: &str) {
     }
 }
 
+/// Drops all prefetched opening segments and segment chains to free RAM.
+pub(super) fn clear_opening() {
+    {
+        let mut o = OPENING.lock();
+        if let Some(o) = o.as_mut() {
+            o.generation = o.generation.wrapping_add(1);
+            o.slots.clear();
+            o.order.clear();
+            o.bytes = 0;
+        }
+    }
+    OPENING_READY.notify_all();
+    SEGMENT_CHAINS.lock().clear();
+}
+
 /// Starts fetching what mpv will ask for first when it opens `master_url`.
 pub(super) fn prefetch_opening(master_url: &str, max_height: u32, audio: Option<&str>, prefer_avc: bool, start: f64) {
     let generation = {

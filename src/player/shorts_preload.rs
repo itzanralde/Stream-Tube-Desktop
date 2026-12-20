@@ -48,6 +48,7 @@ struct Preloads {
     audio_only: bool,
     running: bool,
     ready: bool,
+    startup_pinned: bool,
 }
 
 static STATE: OnceLock<Mutex<Preloads>> = OnceLock::new();
@@ -75,35 +76,34 @@ pub fn clear() {
     if let Some(state) = STATE.get() {
         let mut state = state.lock();
         state.ready = false;
+        state.startup_pinned = false;
         state.upcoming.clear();
         state.videos.clear();
     }
 }
 
-pub fn update(feed: &[VideoItem], quality: u32, audio_only: bool, ready: bool) {
-    let ahead = crate::store::settings_snapshot().shorts_preload.min(MAX_AHEAD) as usize;
-    if ahead == 0 || feed.is_empty() {
-        clear();
-        return;
+/// Clears playback preloads when leaving Shorts while keeping Home startup
+/// preloads alive until Shorts playback takes over.
+pub fn clear_playback() {
+    if let Some(state) = STATE.get() {
+        let mut state = state.lock();
+        if state.startup_pinned {
+            return;
+        }
+        state.ready = false;
+        state.upcoming.clear();
+        state.videos.clear();
     }
-    let current = &feed[0].id;
-    let next = &feed[1..feed.len().min(1 + ahead)];
-    let state = STATE.get_or_init(Default::default);
-    let mut s = state.lock();
-    s.ready = ready;
-    if (s.quality, s.audio_only) != (quality, audio_only) {
-        s.videos.clear();
-        s.quality = quality;
-        s.audio_only = audio_only;
+}
+
+fn ensure_worker(state: &'static Mutex<Preloads>) {
+    {
+        let mut s = state.lock();
+        if !s.ready || s.running || s.next().is_none() {
+            return;
+        }
+        s.running = true;
     }
-    s.videos.retain(|id, _| id == current || next.iter().any(|v| v.id == *id));
-    if !s.upcoming.iter().eq(next.iter().map(|v| &v.id)) {
-        s.upcoming = next.iter().map(|v| v.id.clone()).collect();
-    }
-    if !s.ready || s.running || s.next().is_none() {
-        return;
-    }
-    s.running = true;
     // One worker always takes the nearest missing Short from the latest feed position.
     std::thread::spawn(move || {
         loop {
@@ -135,6 +135,69 @@ pub fn update(feed: &[VideoItem], quality: u32, audio_only: bool, ready: bool) {
             }
         }
     });
+}
+
+/// Preloads the first few Shorts from the Home feed at 480p so opening Shorts
+/// starts fast even when `shorts_preload` is set to 0 in settings.
+pub fn preload_initial(shorts: &[VideoItem]) {
+    let ids: Vec<String> = shorts
+        .iter()
+        .filter(|v| v.is_short)
+        .take(4)
+        .map(|v| v.id.clone())
+        .collect();
+    if ids.is_empty() {
+        return;
+    }
+    let audio_only = crate::store::settings_snapshot().audio_only;
+    let state = STATE.get_or_init(Default::default);
+    {
+        let mut s = state.lock();
+        if !s.startup_pinned && !s.upcoming.is_empty() {
+            return;
+        }
+        if s.startup_pinned && s.upcoming == ids && s.quality == 480 && s.audio_only == audio_only {
+            return;
+        }
+        if (s.quality, s.audio_only) != (480, audio_only) {
+            s.videos.clear();
+            s.quality = 480;
+            s.audio_only = audio_only;
+        }
+        s.startup_pinned = true;
+        s.ready = true;
+        s.upcoming = ids;
+        let upcoming = s.upcoming.clone();
+        s.videos.retain(|id, _| upcoming.contains(id));
+    }
+    ensure_worker(state);
+}
+
+pub fn update(feed: &[VideoItem], quality: u32, audio_only: bool, ready: bool) {
+    let ahead = crate::store::settings_snapshot().shorts_preload.max(3).min(MAX_AHEAD) as usize;
+    if ahead == 0 || feed.is_empty() {
+        clear();
+        return;
+    }
+    let quality = if quality == 0 { 480 } else { quality.min(480) };
+    let current = &feed[0].id;
+    let next = &feed[1..feed.len().min(1 + ahead)];
+    let state = STATE.get_or_init(Default::default);
+    {
+        let mut s = state.lock();
+        s.startup_pinned = false;
+        s.ready = ready;
+        if (s.quality, s.audio_only) != (quality, audio_only) {
+            s.videos.clear();
+            s.quality = quality;
+            s.audio_only = audio_only;
+        }
+        s.videos.retain(|id, _| id == current || next.iter().any(|v| v.id == *id));
+        if !s.upcoming.iter().eq(next.iter().map(|v| &v.id)) {
+            s.upcoming = next.iter().map(|v| v.id.clone()).collect();
+        }
+    }
+    ensure_worker(state);
 }
 
 pub(super) fn cached(url: &str) -> Option<Media> {

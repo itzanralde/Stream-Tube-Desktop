@@ -166,6 +166,9 @@ pub struct Player {
     /// Tracks whether any overlay controls/annotations/prompts are currently visible
     /// so idle time-pos ticks can avoid redundant GPUI redraws in native GPU mode.
     controls_visible: std::cell::Cell<bool>,
+    /// True while a Short is playing its initial 480p fast-start segment before upgrading to 720p.
+    short_fast_start: bool,
+    short_upgrade_task: Option<Task<()>>,
 }
 
 impl EventEmitter<PlayerEvent> for Player {}
@@ -381,6 +384,8 @@ impl Player {
             audio_track: None,
             show_stats: false,
             controls_visible: std::cell::Cell::new(false),
+            short_fast_start: false,
+            short_upgrade_task: None,
         }
         .with_cx(cx)
     }
@@ -555,9 +560,12 @@ impl Player {
             ("input-vo-keyboard".into(), "no".into()),
             ("osc".into(), "no".into()),
             ("cache".into(), "yes".into()),
+            ("cache-pause".into(), "yes".into()),
             ("cache-pause-initial".into(), "no".into()),
             ("cache-pause-wait".into(), "1.5".into()),
-            ("demuxer-readahead-secs".into(), "90".into()),
+            ("demuxer-donate-buffer".into(), "yes".into()),
+            ("stream-buffer-size".into(), "2MiB".into()),
+            ("demuxer-readahead-secs".into(), "180".into()),
             ("network-timeout".into(), "20".into()),
             ("user-agent".into(), ua.into()),
             ("volume".into(), vol),
@@ -975,9 +983,14 @@ impl Player {
             return;
         }
         let live = video.is_live || self.streams.as_ref().is_some_and(|info| info.is_live);
+        let is_short = video.is_short;
         let position = self.mpv.as_ref().and_then(|mpv| mpv.get_f64("time-pos")).unwrap_or(self.time);
-        // a live stream has no start to loop back to (youtube.com offers no Loop there)
-        let looping = self.loop_video && !live;
+        let s = store::settings_snapshot();
+        // a live stream has no start to loop back to (youtube.com offers no Loop there);
+        // also never let a stale Shorts loop flag swallow Autoplay for normal videos.
+        let looping = self.loop_video
+            && !live
+            && (is_short || s.loop_video || !s.autoplay_next || self.autoplay_next.is_none());
         if live && self.live_rejoins < 5 {
             // A live HLS playlist can stop refreshing mid-stream (the URL
             // expired, a reload failed) and mpv reports the end. Ask YouTube
@@ -1423,6 +1436,12 @@ impl Player {
         self.autoplay_next = None;
         self.playback_timing = std::env::var_os("STREAMTUBE_PLAYBACK_TIMING").map(|_| ("open", Instant::now()));
         self.keyboard_feedback = None;
+        self.short_upgrade_task = None;
+        self.short_fast_start = false;
+        super::proxy::clear_opening();
+        if !video.is_short {
+            self.loop_video = store::settings_snapshot().loop_video;
+        }
         self.preloaded_until = 0.0;
         self.has_first_frame = false;
         self.set_playback_ready(false, cx);
@@ -1574,6 +1593,12 @@ impl Player {
                             .or_else(|| s.last_speed.filter(|_| s.remember_speed))
                             .unwrap_or(s.default_speed);
                         p.speed = speed;
+                        if p.video.as_ref().is_some_and(|v| v.is_short) && resume.unwrap_or(0.0) <= 0.1 {
+                            let short_target_q = if p.quality == 0 { 720 } else { p.quality.min(720) };
+                            p.short_fast_start = short_target_q > 480;
+                        } else {
+                            p.short_fast_start = false;
+                        }
                         p.load_current(resume, false, cx);
                     }
                     Err(e) => {
@@ -1710,9 +1735,19 @@ impl Player {
         // filter chain before a new file starts; it costs no lookahead.
         mpv.set("af", &audio_filter(&s.eq_preset, s.normalize_volume, info.loudness_db));
         let is_short = self.video.as_ref().is_some_and(|v| v.is_short) && !info.is_live;
+        let short_target_q = if self.quality == 0 { 720 } else { self.quality.min(720) };
+        let effective_quality = if is_short {
+            if self.short_fast_start {
+                480.min(short_target_q)
+            } else {
+                short_target_q
+            }
+        } else {
+            self.quality
+        };
         let selection = streams::playback_stream(
             &info,
-            self.quality,
+            effective_quality,
             &s.codec_pref,
             self.audio_track.as_deref(),
             self.audio_only,
@@ -1722,14 +1757,14 @@ impl Player {
         let src = match selection {
             Some(streams::PlaybackStream::Hls(url)) if info.hls_only || is_short => {
                 let audio = streams::hls_audio_choice(&info, self.audio_track.as_deref());
-                let source = super::proxy::playback_hls(url, self.quality, audio.as_deref(), self.recovering_picture);
+                let source = super::proxy::playback_hls(url, effective_quality, audio.as_deref(), self.recovering_picture);
                 if !is_short && !info.is_live && source != url {
-                    super::proxy::prefetch_opening(url, self.quality, audio.as_deref(), self.recovering_picture, start.unwrap_or(0.0));
+                    super::proxy::prefetch_opening(url, effective_quality, audio.as_deref(), self.recovering_picture, start.unwrap_or(0.0));
                 }
                 if is_short && !self.recovering_picture && source != url && start.unwrap_or(0.0) == 0.0 {
                     opening = super::shorts_preload::hls_opening_seconds(
                         url,
-                        self.quality,
+                        effective_quality,
                         audio.as_deref(),
                     )
                     .unwrap_or(0.0);
@@ -1740,17 +1775,22 @@ impl Player {
                 // Route live HLS through the local proxy so quality selection, retries,
                 // and SOCKS proxies work reliably (#442, #330).
                 let audio = streams::hls_audio_choice(&info, self.audio_track.as_deref());
-                Some(super::proxy::local_hls(url, self.quality, audio.as_deref()))
+                Some(super::proxy::local_hls(url, effective_quality, audio.as_deref()))
             }
             Some(streams::PlaybackStream::Muxed(m)) => {
+                super::proxy::clear_opening();
                 // Always through the local proxy: it turns mpv's open-ended Range
                 // requests into bounded ones, which googlevideo requires (#319).
                 Some(super::proxy::local_url(&m.url, m.content_length, &m.mime))
             }
             Some(streams::PlaybackStream::Adaptive(v, a)) => {
+                super::proxy::clear_opening();
                 streams::mpv_source(v, a, info.length_secs)
             }
-            None => None,
+            None => {
+                super::proxy::clear_opening();
+                None
+            }
         };
         let Some(src) = src else {
             self.error = Some(translate("No playable stream found").into());
@@ -1770,11 +1810,12 @@ impl Player {
         }
         // Bound network readahead so previously buffered ranges survive a seek,
         // while keeping a steady live buffer and reconnect resilience (#442).
+        opts.push("demuxer-lavf-o=reconnect=1,reconnect_streamed=1,reconnect_on_network_error=1,reconnect_delay_max=5".into());
         if info.is_live {
             opts.push("cache-secs=30".into());
-            opts.push("demuxer-lavf-o=reconnect=1,reconnect_streamed=1,reconnect_on_network_error=1,reconnect_delay_max=5".into());
         } else {
-            opts.push("cache-secs=90".into());
+            opts.push("cache-secs=180".into());
+            opts.push("demuxer-readahead-secs=180".into());
         }
         if let Some(t) = start.filter(|t| *t > 0.0) {
             opts.push(format!("start={t}"));
@@ -1798,6 +1839,57 @@ impl Player {
             self.error = Some(e.to_string());
         } else {
             self.preloaded_until = opening;
+            if is_short && self.short_fast_start && !self.recovering_picture && short_target_q > 480 {
+                let serial = self.load_serial;
+                let short_id = self.video.as_ref().map(|v| v.id.clone());
+                self.short_upgrade_task = Some(cx.spawn(async move |this, cx| {
+                    cx.background_executor().timer(std::time::Duration::from_millis(2000)).await;
+                    let prefetch_args = this
+                        .update(cx, |p, _| {
+                            let same = p.load_serial == serial && p.video.as_ref().map(|v| &v.id) == short_id.as_ref();
+                            if !same || !p.short_fast_start || p.paused || p.loading || p.error.is_some() {
+                                return None;
+                            }
+                            let info = p.streams.clone()?;
+                            let s = store::settings_snapshot();
+                            let url = match streams::playback_stream(
+                                &info,
+                                short_target_q,
+                                &s.codec_pref,
+                                p.audio_track.as_deref(),
+                                p.audio_only,
+                                false,
+                            ) {
+                                Some(streams::PlaybackStream::Hls(u)) => u.to_owned(),
+                                _ => return Some(None),
+                            };
+                            let audio = streams::hls_audio_choice(&info, p.audio_track.as_deref());
+                            Some(Some((url, audio, p.time + 1.0)))
+                        })
+                        .ok()
+                        .flatten();
+                    let Some(maybe_hls) = prefetch_args else { return };
+                    if let Some((url, audio, target_t)) = maybe_hls {
+                        super::proxy::prefetch_seek_target(&url, short_target_q, audio.as_deref(), false, target_t);
+                    }
+                    cx.background_executor().timer(std::time::Duration::from_millis(400)).await;
+                    let _ = this.update(cx, |p, cx| {
+                        let same = p.load_serial == serial && p.video.as_ref().map(|v| &v.id) == short_id.as_ref();
+                        if !same || !p.short_fast_start || p.paused || p.error.is_some() {
+                            return;
+                        }
+                        p.short_fast_start = false;
+                        p.short_upgrade_task = None;
+                        let had_first_frame = p.has_first_frame;
+                        p.load_current(Some(p.time), false, cx);
+                        if had_first_frame {
+                            p.has_first_frame = true;
+                        }
+                    });
+                }));
+            } else {
+                self.short_upgrade_task = None;
+            }
         }
         cx.notify();
     }
@@ -2033,6 +2125,8 @@ impl Player {
             store::update_settings(|s| s.default_quality = q);
         }
         self.quality = q;
+        self.short_upgrade_task = None;
+        self.short_fast_start = false;
         self.sb_prefetched.clear();
         let t = self.time;
         self.load_current(Some(t), true, cx);
@@ -2657,6 +2751,9 @@ impl Player {
     pub fn stop(&mut self, cx: &mut Context<Self>) {
         self.playback_timing = None;
         self.keyboard_feedback = None;
+        self.short_upgrade_task = None;
+        self.short_fast_start = false;
+        super::proxy::clear_opening();
         self.preloaded_until = 0.0;
         self.has_first_frame = false;
         self.set_playback_ready(false, cx);
@@ -2700,6 +2797,59 @@ impl Player {
 
     pub fn current_chapter(&self) -> Option<&Chapter> {
         self.chapters.iter().rev().find(|c| c.start <= self.time + 0.01)
+    }
+
+    /// Forces mpv and the local proxy to buffer further ahead from the current
+    /// position (e.g., when paused and downloading stalled after a network hiccup).
+    pub fn force_rebuffer(&mut self, cx: &mut Context<Self>) {
+        let Some(video) = self.video.clone() else { return };
+        let is_live = video.is_live || self.streams.as_ref().is_some_and(|i| i.is_live);
+        if is_live {
+            return;
+        }
+        if let Some(mpv) = &self.mpv {
+            mpv.set("demuxer-readahead-secs", "180");
+            mpv.set("cache-secs", "180");
+        }
+        let s = store::settings_snapshot();
+        if let Some(info) = self.streams.clone() {
+            let is_short = video.is_short && !info.is_live;
+            let effective_quality = if is_short {
+                let target = if self.quality == 0 { 720 } else { self.quality.min(720) };
+                if self.short_fast_start { 480.min(target) } else { target }
+            } else {
+                self.quality
+            };
+            if let Some(streams::PlaybackStream::Hls(url)) = streams::playback_stream(
+                &info,
+                effective_quality,
+                &s.codec_pref,
+                self.audio_track.as_deref(),
+                self.audio_only,
+                self.recovering_picture,
+            ) {
+                let audio = streams::hls_audio_choice(&info, self.audio_track.as_deref());
+                super::proxy::prefetch_seek_target(
+                    url,
+                    effective_quality,
+                    audio.as_deref(),
+                    self.recovering_picture,
+                    self.time,
+                );
+            }
+        }
+        let buffered_end = self
+            .buffered_ranges()
+            .into_iter()
+            .filter(|&(a, b)| a <= self.time + 1.0 && b >= self.time)
+            .map(|(_, b)| b)
+            .fold(self.cache_time, f64::max);
+        let ahead = (buffered_end - self.time).max(0.0);
+        if ahead < 5.0 && !self.loading {
+            let t = self.time;
+            self.load_current(Some(t), true, cx);
+        }
+        toast(cx, translate("Подгрузка буфера…"));
     }
 
     pub fn highlight(&self) -> Option<&Segment> {

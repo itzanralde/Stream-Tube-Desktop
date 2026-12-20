@@ -3700,6 +3700,13 @@ impl AppView {
             cx.stop_propagation();
             return;
         }
+        if !search_focused && !dialog_focused && m.shift && !m.control && !m.alt && !m.platform && k == "b" {
+            if player(cx).read(cx).video.is_some() {
+                player(cx).update(cx, |p, cx| p.force_rebuffer(cx));
+                cx.stop_propagation();
+                return;
+            }
+        }
         if k == "f5" || (m.control && k == "r" && !search_focused && !dialog_focused) {
             self.refresh(window, cx);
             return;
@@ -5464,7 +5471,7 @@ impl Render for AppView {
                 cx.listener(|this, _, window, cx| this.forward(window, cx)),
             );
         if !is_shorts {
-            crate::player::shorts_preload::clear();
+            crate::player::shorts_preload::clear_playback();
         }
         if let Some(picker) = &self.account_picker {
             let top_controls = div()

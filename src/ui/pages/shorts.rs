@@ -13,7 +13,7 @@ use gpui_kit::component::input::{Input, InputState};
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
-const SLIDE_DURATION: Duration = Duration::from_millis(280);
+const SLIDE_DURATION: Duration = Duration::from_millis(160);
 
 struct ShortSlide {
     previous: usize,
@@ -921,7 +921,7 @@ impl Render for ShortsPage {
         let pl = player(cx);
         let playing = pl.read(cx);
         let ready = playing.playback_ready && self.list.get(self.idx).zip(playing.video.as_ref()).is_some_and(|(short, video)| short.id == video.id);
-        crate::player::shorts_preload::update(&self.list[self.idx..], playing.quality, playing.audio_only, ready);
+        crate::player::shorts_preload::update(&self.list[self.idx..], 480, playing.audio_only, ready);
         if self.initial_play && !self.list.is_empty() {
             // Let the page paint before initializing mpv, including when opening a Short by URL.
             cx.on_next_frame(window, |page, _, cx| {
