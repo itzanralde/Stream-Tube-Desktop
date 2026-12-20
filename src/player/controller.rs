@@ -564,7 +564,6 @@ impl Player {
             ("cache-pause-initial".into(), "no".into()),
             ("cache-pause-wait".into(), "1.5".into()),
             ("demuxer-donate-buffer".into(), "yes".into()),
-            ("stream-buffer-size".into(), "2MiB".into()),
             ("demuxer-readahead-secs".into(), "180".into()),
             ("network-timeout".into(), "20".into()),
             ("user-agent".into(), ua.into()),
@@ -1810,10 +1809,13 @@ impl Player {
         }
         // Bound network readahead so previously buffered ranges survive a seek,
         // while keeping a steady live buffer and reconnect resilience (#442).
-        opts.push("demuxer-lavf-o=reconnect=1,reconnect_streamed=1,reconnect_on_network_error=1,reconnect_delay_max=5".into());
+        // Set `demuxer-lavf-o` directly via property API (never inside `opts.join(",")`
+        // where unquoted commas abort parsing of `start=...` and `pause=no`).
         if info.is_live {
+            mpv.set("demuxer-lavf-o", "reconnect=1,reconnect_streamed=1,reconnect_on_network_error=1,reconnect_delay_max=5");
             opts.push("cache-secs=30".into());
         } else {
+            mpv.set("demuxer-lavf-o", "");
             opts.push("cache-secs=180".into());
             opts.push("demuxer-readahead-secs=180".into());
         }
@@ -1843,48 +1845,24 @@ impl Player {
                 let serial = self.load_serial;
                 let short_id = self.video.as_ref().map(|v| v.id.clone());
                 self.short_upgrade_task = Some(cx.spawn(async move |this, cx| {
-                    cx.background_executor().timer(std::time::Duration::from_millis(2000)).await;
-                    let prefetch_args = this
-                        .update(cx, |p, _| {
-                            let same = p.load_serial == serial && p.video.as_ref().map(|v| &v.id) == short_id.as_ref();
-                            if !same || !p.short_fast_start || p.paused || p.loading || p.error.is_some() {
-                                return None;
-                            }
-                            let info = p.streams.clone()?;
-                            let s = store::settings_snapshot();
-                            let url = match streams::playback_stream(
-                                &info,
-                                short_target_q,
-                                &s.codec_pref,
-                                p.audio_track.as_deref(),
-                                p.audio_only,
-                                false,
-                            ) {
-                                Some(streams::PlaybackStream::Hls(u)) => u.to_owned(),
-                                _ => return Some(None),
-                            };
-                            let audio = streams::hls_audio_choice(&info, p.audio_track.as_deref());
-                            Some(Some((url, audio, p.time + 1.0)))
-                        })
-                        .ok()
-                        .flatten();
-                    let Some(maybe_hls) = prefetch_args else { return };
-                    if let Some((url, audio, target_t)) = maybe_hls {
-                        super::proxy::prefetch_seek_target(&url, short_target_q, audio.as_deref(), false, target_t);
-                    }
-                    cx.background_executor().timer(std::time::Duration::from_millis(400)).await;
+                    cx.background_executor().timer(std::time::Duration::from_millis(2500)).await;
                     let _ = this.update(cx, |p, cx| {
                         let same = p.load_serial == serial && p.video.as_ref().map(|v| &v.id) == short_id.as_ref();
-                        if !same || !p.short_fast_start || p.paused || p.error.is_some() {
+                        if !same
+                            || !p.short_fast_start
+                            || p.paused
+                            || p.loading
+                            || p.buffering
+                            || !p.playback_ready
+                            || p.error.is_some()
+                            || p.time < 1.5
+                            || p.duration <= 6.0
+                        {
                             return;
                         }
                         p.short_fast_start = false;
                         p.short_upgrade_task = None;
-                        let had_first_frame = p.has_first_frame;
                         p.load_current(Some(p.time), false, cx);
-                        if had_first_frame {
-                            p.has_first_frame = true;
-                        }
                     });
                 }));
             } else {
