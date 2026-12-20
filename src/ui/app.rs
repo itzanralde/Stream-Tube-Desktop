@@ -945,7 +945,7 @@ fn play_local_popup() {
     if !clip.exists() {
         return;
     }
-    let ext = store::settings_snapshot().external_player;
+    let ext = store::settings_snapshot().external_player.clone();
     let mpv = if !ext.trim().is_empty() && std::path::Path::new(ext.trim()).exists() {
         std::path::PathBuf::from(ext.trim())
     } else if let Some(local) = std::env::var_os("LOCALAPPDATA") {
