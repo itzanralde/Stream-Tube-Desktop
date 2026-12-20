@@ -535,13 +535,13 @@ pub fn password_lockout_remaining() -> i64 {
 }
 
 /// Records a failed password attempt and returns `(total_fails, lockout_secs_remaining)`.
-/// Every 3 wrong attempts locks input for `3m, 6m, 12m, ...`.
+/// Every 3 wrong attempts locks input for `3m, 6m, 12m, 24m`, capped at `30m`.
 pub fn record_password_failure() -> (u32, i64) {
     let mut st = password_lockout();
     st.fails = st.fails.saturating_add(1);
     if st.fails % 3 == 0 {
         let tier = (st.fails / 3).saturating_sub(1).min(8);
-        let secs = 180i64.saturating_mul(1i64 << tier);
+        let secs = 180i64.saturating_mul(1i64 << tier).min(30 * 60);
         st.locked_until = crate::api::json::now() + secs;
     }
     if let Ok(json) = serde_json::to_string(&st) {

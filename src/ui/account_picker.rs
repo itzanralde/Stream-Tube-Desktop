@@ -20,7 +20,6 @@ pub enum PickerOutcome {
     SwitchOther(usize),
     Guest,
     AddAccount,
-    EasterEgg,
 }
 
 #[derive(Clone, Debug)]
@@ -161,14 +160,8 @@ impl AccountPicker {
                 UnlockTarget::Other { index, .. } => cx.emit(PickerOutcome::SwitchOther(index)),
             }
         } else {
-            let (fails, remaining) = record_password_failure();
+            let (_fails, remaining) = record_password_failure();
             self.pin_input.clear();
-            if fails == 5 {
-                self.unlock_target = None;
-                self.pin_error = false;
-                cx.emit(PickerOutcome::EasterEgg);
-                return;
-            }
             self.pin_error = true;
             if remaining > 0 {
                 self.ensure_lockout_timer(cx);

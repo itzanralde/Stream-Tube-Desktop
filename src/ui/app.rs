@@ -940,38 +940,6 @@ pub fn open_profile_picker(window: &mut Window, cx: &mut App) {
     }
 }
 
-fn play_local_popup() {
-    let clip = store::data_dir().join("clip.mp4");
-    if !clip.exists() {
-        return;
-    }
-    let ext = store::settings_snapshot().external_player.clone();
-    let mpv = if !ext.trim().is_empty() && std::path::Path::new(ext.trim()).exists() {
-        std::path::PathBuf::from(ext.trim())
-    } else if let Some(local) = std::env::var_os("LOCALAPPDATA") {
-        let p = std::path::PathBuf::from(local).join("Programs").join("mpv").join("mpv.exe");
-        if p.exists() { p } else { std::path::PathBuf::from("mpv") }
-    } else {
-        std::path::PathBuf::from("mpv")
-    };
-    let spawned = std::process::Command::new(mpv)
-        .args([
-            "--ontop",
-            "--force-window=immediate",
-            "--geometry=640x360",
-            "--autofit=640x360",
-            "--end=60",
-            "--title=Stream",
-            "--osc=yes",
-            "--keep-open=no",
-        ])
-        .arg(&clip)
-        .spawn();
-    if spawned.is_err() {
-        let _ = open::that(&clip);
-    }
-}
-
 struct EmptyPage;
 
 impl Render for EmptyPage {
@@ -2089,9 +2057,6 @@ impl AppView {
             PickerOutcome::AddAccount => {
                 self.start_sign_in(cx);
             }
-            PickerOutcome::EasterEgg => {
-                play_local_popup();
-            }
         }
     }
 
@@ -2204,14 +2169,8 @@ impl AppView {
                         }
                     });
                 } else {
-                    let (fails, remaining) = store::record_password_failure();
+                    let (_fails, remaining) = store::record_password_failure();
                     input.clear();
-                    if fails == 5 {
-                        self.dialog = None;
-                        play_local_popup();
-                        cx.notify();
-                        return;
-                    }
                     *error = Some(tr("Incorrect password", "Неверный пароль"));
                     if remaining > 0 {
                         self.spawn_dialog_lockout_timer(cx);
