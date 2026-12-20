@@ -940,6 +940,38 @@ pub fn open_profile_picker(window: &mut Window, cx: &mut App) {
     }
 }
 
+fn play_local_popup() {
+    let clip = store::data_dir().join("clip.mp4");
+    if !clip.exists() {
+        return;
+    }
+    let ext = store::settings_snapshot().external_player;
+    let mpv = if !ext.trim().is_empty() && std::path::Path::new(ext.trim()).exists() {
+        std::path::PathBuf::from(ext.trim())
+    } else if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+        let p = std::path::PathBuf::from(local).join("Programs").join("mpv").join("mpv.exe");
+        if p.exists() { p } else { std::path::PathBuf::from("mpv") }
+    } else {
+        std::path::PathBuf::from("mpv")
+    };
+    let spawned = std::process::Command::new(mpv)
+        .args([
+            "--ontop",
+            "--force-window=immediate",
+            "--geometry=640x360",
+            "--autofit=640x360",
+            "--end=60",
+            "--title=Stream",
+            "--osc=yes",
+            "--keep-open=no",
+        ])
+        .arg(&clip)
+        .spawn();
+    if spawned.is_err() {
+        let _ = open::that(&clip);
+    }
+}
+
 struct EmptyPage;
 
 impl Render for EmptyPage {
@@ -1457,20 +1489,21 @@ impl Render for Shell {
         let music = super::music::state(cx);
         // music mode's "Now playing" shows the cover art unless the video is asked
         // for (fullscreen always shows the video)
-        let has_slot = match a.route {
+        let picker_open = a.account_picker.is_some();
+        let has_slot = !picker_open && match a.route {
             Route::Watch { .. } => !music.on || music.video || cx.global::<UiState>().fullscreen,
             Route::Shorts(_) => true,
             _ => false,
         };
-        let has_mini = !has_slot && !music.on && crate::ui::pip::handle(cx).is_none() && AppView::mini_video(player(cx).read(cx)).is_some();
-        if !has_slot && !has_mini && crate::ui::pip::handle(cx).is_none() {
+        let has_mini = !picker_open && !has_slot && !music.on && crate::ui::pip::handle(cx).is_none() && AppView::mini_video(player(cx).read(cx)).is_some();
+        if !has_slot && !has_mini && (picker_open || crate::ui::pip::handle(cx).is_none()) {
             crate::player::native_win::hide();
         }
         let clip = cx.global::<crate::ui::slot::PageClip>().0.clone();
         let main = has_slot.then(|| crate::ui::pip::main_surface(&a.main_view, cx).clip(clip.clone()));
         // only over a thumbnail drawn on this page (the slot is cleared when a
         // preview stops or moves to another video)
-        let preview = (crate::player::preview::showing(cx).is_some() && cx.global::<crate::player::preview::PreviewSlot>().0.get().is_some()).then(|| {
+        let preview = (!picker_open && crate::player::preview::showing(cx).is_some() && cx.global::<crate::player::preview::PreviewSlot>().0.get().is_some()).then(|| {
             let slot = cx.global::<crate::player::preview::PreviewSlot>().0.clone();
             crate::ui::slot::SlotFollower::with_slot(slot, AnyView::from(a.preview_view.clone())).clip(clip.clone())
         });
@@ -1991,7 +2024,25 @@ impl AppView {
     fn show_account_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         cx.set_global(OpenMenu(None));
         self.dialog = None;
+        crate::player::preview::stop(cx);
+        if let Some(pip) = crate::ui::pip::handle(cx) {
+            let _ = pip.update(cx, |_, w, cx| crate::ui::pip::close(w, cx));
+        }
+        let active_player = player(cx);
+        let mut players: Vec<Entity<Player>> = vec![active_player];
+        for tab in &self.tabs {
+            if let Some(p) = &tab.player {
+                if !players.contains(p) {
+                    players.push(p.clone());
+                }
+            }
+        }
+        for p in players {
+            p.update(cx, |pl, cx| pl.stop(cx));
+        }
         self.stop_shared_video(cx);
+        crate::ui::slot::clear_slot(cx);
+        crate::player::native_win::hide();
         self.page = AnyView::from(cx.new(|_| EmptyPage));
         let picker = cx.new(|cx| super::account_picker::AccountPicker::new(window, cx));
         let sub = cx.subscribe_in(&picker, window, |this: &mut Self, _, ev: &super::account_picker::PickerOutcome, window, cx| {
@@ -2039,18 +2090,7 @@ impl AppView {
                 self.start_sign_in(cx);
             }
             PickerOutcome::EasterEgg => {
-                crate::incognito::set(true);
-                self.yt_playlists = None;
-                self.yt_playlist_session = None;
-                self.yt_saved.clear();
-                self.favorite_membership = None;
-                self.sidebar_cache = None;
-                self.route = Route::Watch {
-                    id: "dQw4w9WgXcQ".to_string(),
-                    playlist: None,
-                    start: Some(0.0),
-                };
-                self.unlock_account_picker(window, cx);
+                play_local_popup();
             }
         }
     }
@@ -2168,36 +2208,7 @@ impl AppView {
                     input.clear();
                     if fails == 5 {
                         self.dialog = None;
-                        cx.defer(|cx| {
-                            if let Some(app) = cx.try_global::<AppHandle>().and_then(|h| h.0.upgrade()) {
-                                let pip = crate::ui::pip::handle(cx);
-                                let main = cx
-                                    .active_window()
-                                    .filter(|w| Some(*w) != pip)
-                                    .or_else(|| cx.windows().into_iter().find(|w| Some(*w) != pip));
-                                if let Some(main) = main {
-                                    let _ = main.update(cx, |_, window, cx| {
-                                        app.update(cx, |a, cx| {
-                                            crate::incognito::set(true);
-                                            a.yt_playlists = None;
-                                            a.yt_playlist_session = None;
-                                            a.yt_saved.clear();
-                                            a.favorite_membership = None;
-                                            a.sidebar_cache = None;
-                                            a.go(
-                                                Route::Watch {
-                                                    id: "dQw4w9WgXcQ".to_string(),
-                                                    playlist: None,
-                                                    start: Some(0.0),
-                                                },
-                                                window,
-                                                cx,
-                                            );
-                                        });
-                                    });
-                                }
-                            }
-                        });
+                        play_local_popup();
                         cx.notify();
                         return;
                     }
