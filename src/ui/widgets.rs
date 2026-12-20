@@ -318,10 +318,25 @@ struct Glide {
     wheel: Option<std::time::Instant>,
 }
 
+static LAST_SCROLL_AT: parking_lot::Mutex<Option<std::time::Instant>> = parking_lot::Mutex::new(None);
+
+/// Returns true while a scroll gesture happened within the last 250ms, so
+/// cards can skip stream prefetches and hover-preview work during scrolling.
+pub fn is_scrolling() -> bool {
+    LAST_SCROLL_AT
+        .lock()
+        .is_some_and(|t| t.elapsed() < std::time::Duration::from_millis(250))
+}
+
+fn mark_scrolled() {
+    *LAST_SCROLL_AT.lock() = Some(std::time::Instant::now());
+}
+
 /// Scrolls the page on screen for PageUp/PageDown, Home/End, the arrow keys and
 /// Space / Shift+Space. Returns false when the key isn't a scrolling key.
 pub fn scroll_page_key(key: &str, shift: bool, window: &mut Window) -> bool {
     let Some((id, handle)) = ACTIVE_PAGE.with(|a| a.borrow().clone()) else { return false };
+    mark_scrolled();
     if key == "end" && handle.jump_to_end() {
         GLIDES.with(|g| g.borrow_mut().remove(id));
         window.refresh();
@@ -374,7 +389,7 @@ fn scroll_target(now: f32, delta: f32, max: f32) -> f32 {
 /// scrolling is already smooth and passes through untouched.
 fn smooth_scroll(id: &'static str, handle: Rc<dyn PageScrollHandle>) -> impl IntoElement {
     /// how quickly it settles: ~63% of the way every TAU
-    const TAU: f32 = 0.045;
+    const TAU: f32 = 0.032;
     /// mouse-wheel notches move a bit further than gpui's line step
     const WHEEL_BOOST: f32 = 1.4;
     let wheel_handle = handle.clone();
@@ -402,7 +417,7 @@ fn smooth_scroll(id: &'static str, handle: Rc<dyn PageScrollHandle>) -> impl Int
                 }
                 st.target = st.target.clamp(-max.max(0.0), 0.0);
                 let gap = st.target - st.shown;
-                if gap.abs() < 0.5 {
+                if gap.abs() < 1.5 {
                     st.shown = st.target;
                 } else {
                     let dt = now.duration_since(st.last).as_secs_f32().min(0.05);
@@ -419,6 +434,7 @@ fn smooth_scroll(id: &'static str, handle: Rc<dyn PageScrollHandle>) -> impl Int
             let wheel_handle = wheel_handle.clone();
             window.on_mouse_event(move |ev: &ScrollEvent, phase, _, _| {
                 if phase == DispatchPhase::Capture && wheel_handle.viewport_bounds().contains(&ev.position) {
+                    mark_scrolled();
                     GLIDES.with(|g| {
                         if let Some(st) = g.borrow_mut().get_mut(id) {
                             st.precise = ev.delta.precise();

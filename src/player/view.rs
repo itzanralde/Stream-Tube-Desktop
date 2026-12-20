@@ -1029,6 +1029,12 @@ impl Render for PlayerView {
                                     let cy1 = (f32::from(c.origin.y) + f32::from(c.size.height)) * scale;
                                     (cx0, cy0, cx1, cy1)
                                 });
+                                if let Some((cx0, cy0, cx1, cy1)) = clip {
+                                    if y + h <= cy0 || y >= cy1 || x + w <= cx0 || x >= cx1 {
+                                        super::native_win::hide();
+                                        return;
+                                    }
+                                }
                                 super::native_win::update_composition(swapchain_ptr, window_hwnd, x, y, w, h, clip);
                             } else {
                                 super::native_win::hide();

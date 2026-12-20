@@ -18,7 +18,7 @@ enum HistTab {
 
 pub struct HistoryPage {
     filter: Entity<InputState>,
-    scroll: ScrollHandle,
+    scroll: ListState,
     limit: usize,
     tab: HistTab,
     account: Option<Account>,
@@ -29,6 +29,13 @@ pub struct HistoryPage {
     yt_loaded_more: bool,
     yt_head: HashSet<String>,
     yt_revision: u64,
+    cached_device: std::sync::Arc<Vec<store::HistoryEntry>>,
+    cached_device_gen: u64,
+    cached_device_q: String,
+    cached_device_limit: usize,
+    cached_searches: std::sync::Arc<Vec<String>>,
+    cached_search_gen: u64,
+    cached_search_q: String,
 }
 
 impl HistoryPage {
@@ -39,7 +46,7 @@ impl HistoryPage {
         let tab = if account.is_some() { HistTab::Account } else { HistTab::Device };
         let mut s = Self {
             filter,
-            scroll: ScrollHandle::new(),
+            scroll: ListState::new(0, ListAlignment::Top, px(160.)),
             limit: 100,
             tab,
             account,
@@ -50,6 +57,13 @@ impl HistoryPage {
             yt_loaded_more: false,
             yt_head: HashSet::new(),
             yt_revision: 0,
+            cached_device: std::sync::Arc::new(Vec::new()),
+            cached_device_gen: u64::MAX,
+            cached_device_q: String::new(),
+            cached_device_limit: 0,
+            cached_searches: std::sync::Arc::new(Vec::new()),
+            cached_search_gen: u64::MAX,
+            cached_search_q: String::new(),
         };
         if !crate::incognito::active() {
             refresh_current(cx, true);
@@ -299,45 +313,200 @@ impl Render for HistoryPage {
         for (t, label) in tab_defs {
             tabs = tabs.child(chip(SharedString::from(format!("ht-{label}")), translate(label), self.tab == t, cx).on_click(cx.listener(move |this, _, _, cx| {
                 this.tab = t;
+                this.scroll.reset(0);
                 if t == HistTab::Account {
                     refresh_current(cx, true);
                 }
                 cx.notify();
             })));
         }
-        let entries = if self.tab == HistTab::Device { store::history_list(&q, self.limit) } else { Vec::new() };
-        let mut list = div().flex().flex_col().gap_4().flex_1().min_w_0();
-        let mut cur_day = String::new();
-        for h in &entries {
-            let day = chrono::DateTime::from_timestamp(h.watched_at, 0)
-                .map(|d| d.with_timezone(&chrono::Local).format("%A, %B %-d, %Y").to_string())
-                .unwrap_or_default();
-            if day != cur_day {
-                list = list.child(div().pt_4().text_lg().font_weight(FontWeight::BOLD).text_color(p.text).child(day.clone()));
-                cur_day = day;
+        let gen = store::generation();
+        let weak = cx.entity().downgrade();
+        let left_area: AnyElement = match self.tab {
+            HistTab::Device => {
+                if self.cached_device_gen != gen || self.cached_device_q != q || self.cached_device_limit != self.limit {
+                    self.cached_device = std::sync::Arc::new(store::history_list(&q, self.limit));
+                    self.cached_device_gen = gen;
+                    self.cached_device_q = q.clone();
+                    self.cached_device_limit = self.limit;
+                }
+                let entries = self.cached_device.clone();
+                if entries.is_empty() {
+                    empty_state("history", if q.is_empty() { "Your watch history is empty" } else { "No matches" }, "", cx).into_any_element()
+                } else {
+                    #[derive(Clone)]
+                    enum DevRow {
+                        Day(String),
+                        Entry(usize),
+                        BottomPad,
+                    }
+                    let mut rows = Vec::with_capacity(entries.len() + 8);
+                    let mut cur_day = String::new();
+                    for (i, h) in entries.iter().enumerate() {
+                        let day = chrono::DateTime::from_timestamp(h.watched_at, 0)
+                            .map(|d| d.with_timezone(&chrono::Local).format("%A, %B %-d, %Y").to_string())
+                            .unwrap_or_default();
+                        if day != cur_day {
+                            rows.push(DevRow::Day(day.clone()));
+                            cur_day = day;
+                        }
+                        rows.push(DevRow::Entry(i));
+                    }
+                    rows.push(DevRow::BottomPad);
+                    let old_count = self.scroll.item_count();
+                    if rows.len() != old_count {
+                        let shared = old_count.min(rows.len());
+                        self.scroll.splice(shared..old_count, rows.len() - shared);
+                    }
+                    let hlist = list(self.scroll.clone(), move |index, _, cx| {
+                        let p = pal(cx);
+                        match &rows[index] {
+                            DevRow::Day(day) => div().pt_4().pb_2().text_lg().font_weight(FontWeight::BOLD).text_color(p.text).child(day.clone()).into_any_element(),
+                            DevRow::Entry(i) => {
+                                let h = &entries[*i];
+                                let id = h.video.id.clone();
+                                div()
+                                    .flex()
+                                    .items_start()
+                                    .gap_2()
+                                    .pb_4()
+                                    .child(div().flex_1().min_w_0().child(video_row(&h.video, px(246.), cx)))
+                                    .child(icon_button(SharedString::from(format!("hx-{}", h.video.id)), "x", cx).on_click(move |_, _, cx| {
+                                        cx.stop_propagation();
+                                        store::history_remove(&id);
+                                        cx.default_global::<Watched>().0.remove(&id);
+                                        crate::ui::app::refresh_all_pages(cx);
+                                    }))
+                                    .into_any_element()
+                            }
+                            DevRow::BottomPad => div().h_24().into_any_element(),
+                        }
+                    })
+                    .absolute()
+                    .inset_0();
+                    scroll_viewport("hist-scroll", &self.scroll, hlist, window, cx).into_any_element()
+                }
             }
-            let id = h.video.id.clone();
-            list = list.child(
-                div()
-                    .flex()
-                    .items_start()
-                    .gap_2()
-                    .child(div().flex_1().min_w_0().child(video_row(&h.video, px(246.), cx)))
-                    .child(icon_button(SharedString::from(format!("hx-{}", h.video.id)), "x", cx).on_click(cx.listener(move |_, _, _, cx| {
-                        cx.stop_propagation();
-                        store::history_remove(&id);
-                        cx.default_global::<Watched>().0.remove(&id);
-                        crate::ui::app::refresh_all_pages(cx);
-                    }))),
-            );
-        }
-        if self.tab == HistTab::Account {
-            list = self.account_list(&q, cx);
-        } else if self.tab == HistTab::Searches {
-            list = self.search_list(&q, cx);
-        } else if entries.is_empty() {
-            list = list.child(empty_state("history", if q.is_empty() { "Your watch history is empty" } else { "No matches" }, "", cx));
-        }
+            HistTab::Account => {
+                let has_more = self.yt_cont.is_some();
+                match &self.yt {
+                    None => empty_state("history", "Sign in to see your YouTube watch history", "", cx).into_any_element(),
+                    Some(Load::Loading) => loading_row(cx).into_any_element(),
+                    Some(Load::Error(e)) => empty_state("cloud-off", "Could not load your YouTube history", e, cx).into_any_element(),
+                    Some(Load::Ready(videos)) => {
+                        let ql = q.to_lowercase();
+                        let shown: std::sync::Arc<Vec<Entry>> = std::sync::Arc::new(
+                            videos
+                                .iter()
+                                .filter(|entry| {
+                                    let v = &entry.video;
+                                    ql.is_empty() || v.title.to_lowercase().contains(&ql) || v.channel_name.to_lowercase().contains(&ql)
+                                })
+                                .cloned()
+                                .collect(),
+                        );
+                        if shown.is_empty() {
+                            empty_state("history", if q.is_empty() { "Your YouTube watch history is empty" } else { "No matches" }, "", cx).into_any_element()
+                        } else {
+                            let count = shown.len();
+                            let total_rows = count + usize::from(has_more) + 1;
+                            let old_count = self.scroll.item_count();
+                            if total_rows != old_count {
+                                let shared = old_count.min(total_rows);
+                                self.scroll.splice(shared..old_count, total_rows - shared);
+                            }
+                            let hlist = list(self.scroll.clone(), move |index, _, cx| {
+                                if index < count {
+                                    let entry = &shown[index];
+                                    let v = &entry.video;
+                                    let id = v.id.clone();
+                                    let w = weak.clone();
+                                    return div()
+                                        .flex()
+                                        .items_start()
+                                        .gap_2()
+                                        .pb_4()
+                                        .child(div().flex_1().min_w_0().child(video_row(v, px(246.), cx)))
+                                        .when(entry.removal_token.is_some(), |d| {
+                                            d.child(icon_button(SharedString::from(format!("yhx-{}", v.id)), "x", cx).on_click(move |_, _, cx| {
+                                                cx.stop_propagation();
+                                                let _ = w.update(cx, |this, cx| this.remove_account_entry(id.clone(), cx));
+                                            }))
+                                        })
+                                        .into_any_element();
+                                }
+                                if has_more && index == count {
+                                    return loading_row(cx).into_any_element();
+                                }
+                                div().h_24().into_any_element()
+                            })
+                            .absolute()
+                            .inset_0();
+                            scroll_viewport("hist-scroll", &self.scroll, hlist, window, cx).into_any_element()
+                        }
+                    }
+                }
+            }
+            HistTab::Searches => {
+                if self.cached_search_gen != gen || self.cached_search_q != q {
+                    let ql = q.to_lowercase();
+                    self.cached_searches = std::sync::Arc::new(
+                        store::search_history("", 500)
+                            .into_iter()
+                            .filter(|s| ql.is_empty() || s.to_lowercase().contains(&ql))
+                            .collect(),
+                    );
+                    self.cached_search_gen = gen;
+                    self.cached_search_q = q.clone();
+                }
+                let items = self.cached_searches.clone();
+                if items.is_empty() {
+                    empty_state("search", if q.is_empty() { "No searches yet" } else { "No matches" }, translate("Searches made in this app show here"), cx).into_any_element()
+                } else {
+                    let count = items.len();
+                    let total_rows = count + 1;
+                    let old_count = self.scroll.item_count();
+                    if total_rows != old_count {
+                        let shared = old_count.min(total_rows);
+                        self.scroll.splice(shared..old_count, total_rows - shared);
+                    }
+                    let hlist = list(self.scroll.clone(), move |index, _, cx| {
+                        if index < count {
+                            let p = pal(cx);
+                            let item = items[index].clone();
+                            let (a, b) = (item.clone(), item.clone());
+                            let w = weak.clone();
+                            return div()
+                                .id(SharedString::from(format!("sh-{index}")))
+                                .flex()
+                                .items_center()
+                                .gap_3()
+                                .px_3()
+                                .py_2()
+                                .mb_1()
+                                .rounded_lg()
+                                .cursor_pointer()
+                                .hover(|d| d.bg(p.hover))
+                                .on_click(move |_, window, cx| navigate(Route::Search(a.clone()), window, cx))
+                                .child(icon("history").size_4().text_color(p.text2))
+                                .child(div().flex_1().min_w_0().truncate().text_color(p.text).child(item))
+                                .child(icon_button(SharedString::from(format!("shx-{index}")), "x", cx).on_click(move |_, _, cx| {
+                                    cx.stop_propagation();
+                                    let _ = w.update(cx, |_, cx| {
+                                        store::search_history_remove(&b);
+                                        cx.notify();
+                                    });
+                                }))
+                                .into_any_element();
+                        }
+                        div().h_24().into_any_element()
+                    })
+                    .absolute()
+                    .inset_0();
+                    scroll_viewport("hist-scroll", &self.scroll, hlist, window, cx).into_any_element()
+                }
+            }
+        };
         let side = div()
             .flex()
             .flex_col()
@@ -367,19 +536,33 @@ impl Render for HistoryPage {
                     cx.notify();
                 })),
             );
-        page_scroll("hist-scroll", &self.scroll).child(
-            div().flex().justify_center().px_6().pt_6().pb_24().child(
+        div()
+            .size_full()
+            .flex()
+            .justify_center()
+            .px_6()
+            .pt_6()
+            .child(
                 div()
                     .w(width)
+                    .h_full()
+                    .min_h_0()
                     .flex()
                     .flex_col()
                     .gap_4()
-                    .child(section_title(translate("History"), cx).text_3xl())
-                    .child(tabs)
-                    .child(div().flex().gap_8().child(list).child(side)),
-            ),
-        )
-        .into_any_element()
+                    .child(div().flex_none().child(section_title(translate("History"), cx).text_3xl()))
+                    .child(div().flex_none().child(tabs))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_h_0()
+                            .flex()
+                            .gap_8()
+                            .child(div().relative().flex_1().min_w_0().h_full().min_h_0().child(left_area))
+                            .child(side),
+                    ),
+            )
+            .into_any_element()
     }
 }
 

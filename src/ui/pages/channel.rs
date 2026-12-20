@@ -17,7 +17,7 @@ pub struct ChannelPage {
     sort_chips: Vec<crate::api::types::SortChip>,
     continuation: Option<String>,
     loading_more: bool,
-    scroll: ScrollHandle,
+    scroll: ListState,
     search: Entity<InputState>,
     searching: Option<String>,
     serial: u64,
@@ -55,7 +55,7 @@ impl ChannelPage {
             sort_chips: Vec::new(),
             continuation: None,
             loading_more: false,
-            scroll: ScrollHandle::new(),
+            scroll: ListState::new(0, ListAlignment::Top, px(240.)),
             search,
             searching: None,
             serial: 0,
@@ -106,6 +106,7 @@ impl ChannelPage {
         self.tab_items = Load::Loading;
         self.sort_chips.clear();
         self.continuation = None;
+        self.scroll.reset(0);
         self.serial += 1;
         let serial = self.serial;
         let id = self.id.clone();
@@ -138,6 +139,7 @@ impl ChannelPage {
         }
         self.tab_items = Load::Loading;
         self.continuation = None;
+        self.scroll.reset(0);
         self.serial += 1;
         let serial = self.serial;
         let info = self.data.ready().map(|d| d.info.clone());
@@ -178,6 +180,7 @@ impl ChannelPage {
         self.searching = Some(q.clone());
         self.tab_items = Load::Loading;
         self.continuation = None;
+        self.scroll.reset(0);
         self.serial += 1;
         let serial = self.serial;
         let id = self.id.clone();
@@ -245,8 +248,8 @@ impl Render for ChannelPage {
         maybe_load_more(&self.scroll, &mut self.loading_more, has_more, cx, |this, cx| this.load_more(cx));
         let width = content_width(cx).min(px(1284.));
         let d = match &self.data {
-            Load::Loading => return page_scroll("ch-scroll", &self.scroll).child(spinner(cx)).into_any_element(),
-            Load::Error(e) => return page_scroll("ch-scroll", &self.scroll).child(error_state(e, cx)).into_any_element(),
+            Load::Loading => return div().size_full().flex().items_center().justify_center().child(spinner(cx)).into_any_element(),
+            Load::Error(e) => return div().size_full().flex().items_center().justify_center().child(error_state(e, cx)).into_any_element(),
             Load::Ready(d) => d.clone(),
         };
         let s = store::settings_snapshot();
@@ -368,49 +371,106 @@ impl Render for ChannelPage {
                 .child(Input::new(&self.search).appearance(false).cleanable(true)),
         );
         let tab_kind = d.tabs.get(self.tab).map(|t| t.kind.clone()).unwrap_or_default();
-        let body: AnyElement = match &self.tab_items {
-            Load::Loading => spinner(cx).into_any_element(),
-            Load::Error(e) => error_state(e, cx).into_any_element(),
-            Load::Ready(items) => {
-                let items: Vec<&Item> = items
+        let is_shorts = tab_kind == "shorts" && self.searching.is_none();
+        let show_channel = tab_kind == "featured" || self.searching.is_some();
+        let (columns, card_w) = if is_shorts {
+            grid_columns(width, 200.0, window.rem_size())
+        } else {
+            grid_columns(width, 280.0, window.rem_size())
+        };
+        let columns = columns.max(1);
+        let ready_items: std::sync::Arc<Vec<Item>> = match &self.tab_items {
+            Load::Ready(items) => std::sync::Arc::new(
+                items
                     .iter()
                     .filter(|i| match i {
                         Item::Video(v) => !store::is_filtered(v, &s) || store::settings_snapshot().blocked_channels.iter().any(|(c, _)| Some(c) == v.channel_id.as_ref()),
-                        // another blocked channel's card goes, like its videos (#267)
                         Item::Channel(c) => !store::is_blocked_channel(&c.id, &s),
                         _ => true,
                     })
-                    .collect();
-                if items.is_empty() {
-                    empty_state("video-off", "This channel has no content here", "", cx).into_any_element()
-                } else if tab_kind == "shorts" && self.searching.is_none() {
-                    let (_, w) = grid_columns(width, 200.0, window.rem_size());
-                    grid(items.iter().filter_map(|i| i.as_video()).map(|v| shorts_card(v, w, cx)).collect(), width).into_any_element()
-                } else {
-                    let (_, w) = grid_columns(width, 280.0, window.rem_size());
-                    let mut col = div().flex().flex_col().gap_6().child(grid(items.iter().map(|i| grid_item(i, w, tab_kind == "featured" || self.searching.is_some(), cx)).collect(), width));
-                    if self.loading_more {
-                        col = col.child(spinner(cx));
-                    }
-                    col.into_any_element()
-                }
-            }
+                    .cloned()
+                    .collect(),
+            ),
+            _ => std::sync::Arc::new(Vec::new()),
         };
-        page_scroll("ch-scroll", &self.scroll)
-            .child(
-                div()
+        let row_chunks: std::sync::Arc<Vec<(usize, usize)>> = if matches!(&self.tab_items, Load::Ready(_)) {
+            std::sync::Arc::new(
+                (0..ready_items.len())
+                    .step_by(columns)
+                    .map(|start| (start, (start + columns).min(ready_items.len())))
+                    .collect(),
+            )
+        } else {
+            std::sync::Arc::new(Vec::new())
+        };
+        // Row 0 = channel header/tabs/sort/status, Rows 1..=chunks = grid rows, optional spinner + bottom pad.
+        let loading_more = self.loading_more;
+        let total_rows = 1 + row_chunks.len() + usize::from(loading_more) + 1;
+        let old_count = self.scroll.item_count();
+        if total_rows != old_count {
+            let shared = old_count.min(total_rows);
+            self.scroll.splice(shared..old_count, total_rows - shared);
+        }
+        let sort_chips_ui = (self.searching.is_none() && !self.sort_chips.is_empty()).then(|| {
+            div().flex().gap_3().children(self.sort_chips.iter().enumerate().map(|(i, c)| {
+                chip(SharedString::from(format!("ch-sort-{i}")), c.title.clone(), c.selected, cx)
+                    .on_click(cx.listener(move |this, _, _, cx| this.select_sort(i, cx)))
+            }))
+        });
+        let status_body: Option<AnyElement> = match &self.tab_items {
+            Load::Loading => Some(spinner(cx).into_any_element()),
+            Load::Error(e) => Some(error_state(e, cx).into_any_element()),
+            Load::Ready(_) if ready_items.is_empty() => Some(empty_state("video-off", "This channel has no content here", "", cx).into_any_element()),
+            _ => None,
+        };
+        let hero = std::rc::Rc::new(std::cell::RefCell::new(Some(
+            div()
+                .flex()
+                .justify_center()
+                .px_6()
+                .pt_4()
+                .pb_4()
+                .child(
+                    div()
+                        .w(width)
+                        .flex()
+                        .flex_col()
+                        .gap_4()
+                        .child(header)
+                        .child(tabs)
+                        .children(sort_chips_ui)
+                        .children(status_body),
+                )
+                .into_any_element(),
+        )));
+        let chunks_len = row_chunks.len();
+        let ch_list = list(self.scroll.clone(), move |index, _, cx| {
+            if index == 0 {
+                return hero.borrow_mut().take().unwrap_or_else(|| div().into_any_element());
+            }
+            let r = index - 1;
+            if r < chunks_len {
+                let (start, end) = row_chunks[r];
+                let cards: Vec<AnyElement> = if is_shorts {
+                    ready_items[start..end].iter().filter_map(|i| i.as_video()).map(|v| shorts_card(v, card_w, cx)).collect()
+                } else {
+                    ready_items[start..end].iter().map(|i| grid_item(i, card_w, show_channel, cx)).collect()
+                };
+                return div()
                     .flex()
                     .justify_center()
                     .px_6()
-                    .pt_4()
-                    .pb_24()
-                    .child(div().w(width).flex().flex_col().gap_4().child(header).child(tabs).when(self.searching.is_none() && !self.sort_chips.is_empty(), |d| {
-                        d.child(div().flex().gap_3().children(self.sort_chips.iter().enumerate().map(|(i, c)| {
-                            chip(SharedString::from(format!("ch-sort-{i}")), c.title.clone(), c.selected, cx)
-                                .on_click(cx.listener(move |this, _, _, cx| this.select_sort(i, cx)))
-                        })))
-                    }).child(body)),
-            )
-            .into_any_element()
+                    .pb(grid_row_gap())
+                    .child(div().w(width).child(grid(cards, width).flex_nowrap()))
+                    .into_any_element();
+            }
+            if loading_more && r == chunks_len {
+                return div().flex().justify_center().py_4().child(spinner(cx)).into_any_element();
+            }
+            div().h_24().into_any_element()
+        })
+        .absolute()
+        .inset_0();
+        scroll_viewport("ch-scroll", &self.scroll, ch_list, window, cx).into_any_element()
     }
 }

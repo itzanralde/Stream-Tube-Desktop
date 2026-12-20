@@ -201,7 +201,8 @@ pub struct WatchPage {
     timed_shown: usize,
     replies: HashMap<String, Load<(Vec<Comment>, Option<String>)>>,
     related_more_loading: bool,
-    scroll: ScrollHandle,
+    scroll: ListState,
+    related_scroll: ListState,
     local_playlist: Option<(i64, String, Vec<VideoItem>)>,
     /// the queue list; it opens scrolled to the video playing (each video is a
     /// new page, so its scroll position isn't kept)
@@ -251,8 +252,7 @@ impl WatchPage {
     /// Live tests: scrolls the page to its bottom.
     #[cfg(test)]
     pub(crate) fn scroll_to_bottom(&self) {
-        let max = self.scroll.max_offset();
-        self.scroll.set_offset(point(px(0.), -max.y));
+        self.scroll.jump_to_end();
     }
 
     /// Live tests: the chat list's viewport and how far it can scroll, once it has messages.
@@ -335,7 +335,8 @@ impl WatchPage {
             timed_shown: 0,
             replies: HashMap::new(),
             related_more_loading: false,
-            scroll: ScrollHandle::new(),
+            scroll: ListState::new(0, ListAlignment::Top, px(240.)),
+            related_scroll: ListState::new(0, ListAlignment::Top, px(200.)),
             local_playlist,
             queue_scroll,
             queue_scrolled_to,
@@ -1530,6 +1531,135 @@ impl WatchPage {
             .into_any_element()
     }
 
+    /// Builds only the comments header (count, sort chips, compose editor/button, timed status).
+    fn render_comments_header(&mut self, w: &WatchInfo, timed_meta: Option<(usize, usize, usize)>, cx: &mut Context<Self>) -> AnyElement {
+        let p = pal(cx);
+        if store::settings_snapshot().hide_comments {
+            return div().into_any_element();
+        }
+        let Some(state) = &self.comments else {
+            return div().py_4().text_sm().text_color(p.text2).child(if w.comments_token.is_none() { translate("Comments are turned off.") } else { "" }).into_any_element();
+        };
+        let data = match state {
+            Load::Loading => return spinner(cx).into_any_element(),
+            Load::Error(e) => return selectable_text("watch-comments-err", tf!("Could not load comments: {0}", e)).py_4().text_sm().text_color(p.text2).into_any_element(),
+            Load::Ready(c) => c.clone(),
+        };
+        let sort_new = self.comment_sort_new;
+        let timed = self.comment_timed;
+        let (top, new) = (data.sort_top_token.clone(), data.sort_new_token.clone());
+        let mut col = div().flex().flex_col().gap_6().pt_6().pb_4().child(
+            div()
+                .flex()
+                .items_center()
+                .gap_6()
+                .child(div().text_xl().font_weight(FontWeight::BOLD).text_color(p.text).child({
+                    let n = data.count_text.clone().or(w.comment_count_text.clone()).unwrap_or_default();
+                    if n.to_lowercase().contains("comment") { n } else { tf!("{0} Comments", n).trim().to_string() }
+                }))
+                .child(
+                    div()
+                        .flex()
+                        .gap_2()
+                        .when_some(top, |d, t| {
+                            d.child(chip("c-top", translate("Top"), !sort_new && !timed, cx).on_click(cx.listener(move |this, _, _, cx| {
+                                this.comment_sort_new = false;
+                                this.set_timed(false, cx);
+                                this.load_comments(t.clone(), false, cx);
+                            })))
+                        })
+                        .child(chip("c-timed", translate("Timed"), timed, cx).on_click(cx.listener(|this, _, _, cx| {
+                            let on = !this.comment_timed;
+                            this.set_timed(on, cx);
+                        })))
+                        .when_some(new, |d, t| {
+                            d.child(chip("c-new", translate("Newest"), sort_new && !timed, cx).on_click(cx.listener(move |this, _, _, cx| {
+                                this.comment_sort_new = true;
+                                this.set_timed(false, cx);
+                                this.load_comments(t.clone(), false, cx);
+                            })))
+                        }),
+                )
+                .when(self.narrow, |d| {
+                    d.child(div().flex_1()).child(icon_button("comments-fold", "chevron-up", cx).on_click(cx.listener(|this, _, _, cx| {
+                        this.comments_open = false;
+                        cx.notify();
+                    })))
+                }),
+        );
+        if let Some(editor) = self.comment_editor(None, cx) {
+            col = col.child(editor);
+        } else if let Some(params) = data.create_params.clone().filter(|_| self.comment_account().is_some()) {
+            col = col.child(pill("comment-compose", Some("message-square"), "Write a comment", cx).on_click(
+                cx.listener(move |this, _, window, cx| this.compose_comment(None, params.clone(), window, cx)),
+            ));
+        } else if self.comment_account().is_none() && crate::api::web::connected() {
+            if let Some(token) = w.comments_token.clone() {
+                col = col.child(pill("comment-reload", Some("refresh-cw"), "Reload comments", cx)
+                    .on_click(cx.listener(move |this, _, _, cx| this.load_comments(token.clone(), false, cx))));
+            }
+        } else if crate::incognito::active() {
+            col = col.child(pill("comment-incognito", Some("incognito"), "Turn off Incognito to post comments", cx)
+                .on_click(|_, _, cx| crate::ui::app::set_incognito(false, cx)));
+        } else if !crate::api::web::connected() {
+            col = col.child(pill("comment-connect", Some("circle-user"), "Connect to post comments", cx)
+                .on_click(|_, _, cx| crate::ui::app::open_web_sign_in(cx)));
+        }
+        if let Some((total, reached_len, later)) = timed_meta {
+            col = col.child(div().text_sm().text_color(p.text2).child(if total == 0 {
+                if data.continuation.is_some() && data.comments.len() < 400 {
+                    tf!("Looking for comments with timestamps… ({0} checked)", data.comments.len())
+                } else {
+                    tf!("None of the {0} comments checked mention a timestamp.", data.comments.len())
+                }
+            } else if reached_len == 0 {
+                tf!("Comments appear here as the video reaches the moment they mention ({0} so far).", total)
+            } else if later > 0 {
+                tf!("{0} more later in the video", later)
+            } else {
+                String::new()
+            }));
+        }
+        col.into_any_element()
+    }
+
+    fn render_timed_comment_row(&mut self, i: usize, t: f64, c: &Comment, cx: &mut Context<Self>) -> AnyElement {
+        let p = pal(cx);
+        div()
+            .flex()
+            .gap_3()
+            .p_2()
+            .pb_4()
+            .rounded_lg()
+            .when(i == 0, |d| d.bg(p.hover))
+            .child(
+                div()
+                    .id(SharedString::from(format!("ctime-{}", c.id)))
+                    .flex_none()
+                    .h_6()
+                    .px_2()
+                    .flex()
+                    .items_center()
+                    .rounded_md()
+                    .bg(p.chip)
+                    .text_xs()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(p.link)
+                    .cursor_pointer()
+                    .child(crate::api::json::format_duration(t as u64))
+                    .on_click(move |_, _, cx| {
+                        player(cx).update(cx, |p, cx| {
+                            p.seek_to(t);
+                            p.set_paused(false, cx);
+                            cx.notify();
+                        })
+                    }),
+            )
+            .child(div().flex_1().min_w_0().child(self.render_comment(c, false, cx)))
+            .into_any_element()
+    }
+
+    #[allow(dead_code)]
     fn render_comments(&mut self, w: &WatchInfo, cx: &mut Context<Self>) -> AnyElement {
         let p = pal(cx);
         if store::settings_snapshot().hide_comments {
@@ -2135,6 +2265,73 @@ impl WatchPage {
             .into_any_element()
     }
 
+    fn render_related_header(&self, cx: &App) -> AnyElement {
+        let p = pal(cx);
+        let autoplay = store::settings_snapshot().autoplay_next;
+        div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .pb_2()
+            .child(div().text_base().font_weight(FontWeight::SEMIBOLD).text_color(p.text).child(translate("Up next")))
+            .child(
+                div()
+                    .id("autoplay")
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .text_xs()
+                    .text_color(p.text2)
+                    .cursor_pointer()
+                    .child(translate("Autoplay"))
+                    .child(
+                        div()
+                            .w(px(36.))
+                            .h(px(14.))
+                            .rounded_full()
+                            .bg(if autoplay { p.text2 } else { p.hover })
+                            .relative()
+                            .child(div().absolute().top(px(-3.)).left(if autoplay { px(16.) } else { px(-2.) }).size(px(20.)).rounded_full().bg(if autoplay { p.text } else { p.text3 })),
+                    )
+                    .on_click(|_, _, cx| {
+                        store::update_settings(|s| s.autoplay_next ^= true);
+                        cx.refresh_windows();
+                    }),
+            )
+            .into_any_element()
+    }
+
+    fn render_related_item(it: &Item, thumb_size: Size<Pixels>, cx: &mut App) -> AnyElement {
+        let p = pal(cx);
+        match it {
+            Item::Video(v) => div().pb_2().child(compact_row(v, thumb_size, false, None, Vec::new(), cx)).into_any_element(),
+            Item::Playlist(pl) => {
+                let id = pl.id.clone();
+                div()
+                    .id(SharedString::from(format!("rp-{}", pl.id)))
+                    .flex()
+                    .gap_2()
+                    .p_1()
+                    .pb_2()
+                    .cursor_pointer()
+                    .on_click(move |_, window, cx| navigate(Route::Playlist(id.clone()), window, cx))
+                    .child(playlist_thumb(pl.thumbnail.clone(), pl.video_count_text.clone(), thumb_size.width, thumb_size.height, cx).flex_none())
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .min_w_0()
+                            .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(p.text).text_ellipsis().line_clamp(2).child(pl.title.clone()))
+                            .when_some(pl.channel_name.clone(), |d, c| d.child(div().text_xs().text_color(p.text2).child(c))),
+                    )
+                    .into_any_element()
+            }
+            Item::Channel(_) => div().into_any_element(),
+        }
+    }
+
+    #[allow(dead_code)]
     fn render_related(&mut self, w: &WatchInfo, cx: &mut Context<Self>) -> AnyElement {
         let p = pal(cx);
         let s = store::settings_snapshot();
@@ -2225,6 +2422,36 @@ impl WatchPage {
     }
 }
 
+fn sync_list_count(state: &ListState, new_count: usize) {
+    let old_count = state.item_count();
+    if new_count != old_count {
+        let shared = old_count.min(new_count);
+        state.splice(shared..old_count, new_count - shared);
+    }
+}
+
+#[derive(Clone)]
+enum WatchLeftRow {
+    Hero,
+    Comment(usize),
+    TimedComment(usize),
+    CommentsSpinner,
+    SecondaryHero,
+    Related(usize),
+    ShortsShelf,
+    RelatedSpinner,
+    BottomPad,
+}
+
+#[derive(Clone)]
+enum WatchRightRow {
+    Hero,
+    Item(usize),
+    ShortsShelf,
+    Spinner,
+    BottomPad,
+}
+
 impl Render for WatchPage {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         crate::perf::add(&crate::perf::PAGE_RENDERS, 1);
@@ -2232,23 +2459,6 @@ impl Render for WatchPage {
         let ui = *cx.global::<UiState>();
         let settings = store::settings_snapshot();
         let theater = settings.theater_mode;
-        // infinite scroll: comments, then related
-        if near_bottom(&self.scroll, 600.0) {
-            // folded comments don't load more: Up Next is what's at the bottom then
-            let comments_shown = !self.narrow || self.comments_open;
-            if let (Some(Load::Ready(c)), true) = (&self.comments, comments_shown) {
-                if let (Some(tok), false) = (c.continuation.clone(), self.comments_more_loading) {
-                    self.comments_more_loading = true;
-                    let t = tok.clone();
-                    cx.defer_in_entity(move |this, cx| this.load_comments(t, true, cx));
-                }
-            }
-            let has_rel = self.info.ready().map(|w| w.related_continuation.is_some()).unwrap_or(false);
-            if has_rel && !self.related_more_loading {
-                self.related_more_loading = true;
-                cx.defer_in_entity(|this, cx| this.load_more_related(cx));
-            }
-        }
         if ui.fullscreen {
             let has_chat = self.chat.is_some() && self.info.ready().is_some_and(|w| w.live_chat.is_some());
             if !has_chat {
@@ -2314,8 +2524,6 @@ impl Render for WatchPage {
         let side_w = px(402.);
         let two_col = avail > px(1000.);
         self.narrow = !two_col;
-        // the main column grows with the window, as long as the player still fits
-        // below the top bar with the start of the title showing (#230)
         let max_primary = ((vp.height - px(56. + 120.)) * (16. / 9.)).max(px(1280.));
         let primary_w = if two_col { (avail - side_w - px(24.)).min(max_primary) } else { avail };
         let full_height = theater && settings.theater_full_height;
@@ -2324,75 +2532,371 @@ impl Render for WatchPage {
         } else {
             primary_w * (9. / 16.)
         };
+        let split_two = two_col && !theater;
+        let comments_shown = (!self.narrow || self.comments_open) && !settings.hide_comments;
+
+        // Infinite scroll triggers (independent per column in two-column mode).
+        if near_bottom(&self.scroll, 600.0) {
+            if let (Some(Load::Ready(c)), true) = (&self.comments, comments_shown) {
+                if let (Some(tok), false) = (c.continuation.clone(), self.comments_more_loading) {
+                    self.comments_more_loading = true;
+                    let t = tok.clone();
+                    cx.defer_in_entity(move |this, cx| this.load_comments(t, true, cx));
+                }
+            }
+            if !split_two {
+                let has_rel = self.info.ready().map(|w| w.related_continuation.is_some()).unwrap_or(false);
+                if has_rel && !self.related_more_loading {
+                    self.related_more_loading = true;
+                    cx.defer_in_entity(|this, cx| this.load_more_related(cx));
+                }
+            }
+        }
+        if split_two && near_bottom(&self.related_scroll, 600.0) {
+            let has_rel = self.info.ready().map(|w| w.related_continuation.is_some()).unwrap_or(false);
+            if has_rel && !self.related_more_loading {
+                self.related_more_loading = true;
+                cx.defer_in_entity(|this, cx| this.load_more_related(cx));
+            }
+        }
+
+        // Hide the DirectComposition video overlay when Row 0 (player_box) is scrolled off-screen.
+        if self.scroll.logical_scroll_top().item_ix > 0 {
+            crate::ui::slot::clear_slot(cx);
+            crate::player::native_win::hide();
+        }
+
         let info = match &self.info {
             Load::Ready(w) => Some(w.clone()),
             _ => None,
         };
-        let primary_info: AnyElement = match (&self.info, &info) {
-            (_, Some(w)) => {
-                let i = self.render_info(w, cx);
-                let c = if !two_col && !self.comments_open { self.render_comments_card(w, cx) } else { self.render_comments(w, cx) };
-                div().flex().flex_col().child(i).child(c).into_any_element()
-            }
-            (Load::Error(e), _) => selectable_text("watch-err", tf!("Could not load video details: {0}", e)).py_4().text_color(p.text2).into_any_element(),
-            _ => spinner(cx).into_any_element(),
+        let comments_ready = match &self.comments {
+            Some(Load::Ready(c)) => Some(c.clone()),
+            _ => None,
         };
-        let chapters_panel = self.render_chapters_panel(cx);
-        let queue_panel = self.render_queue_panel(window, cx);
-        let chat_panel = self.render_chat((two_col && !theater).then_some(player_h), window, cx);
-        let related = info.as_ref().map(|w| self.render_related(w, cx));
-        let secondary = div()
-            .flex()
-            .flex_col()
-            .w(if two_col { side_w } else { avail })
-            .flex_none()
-            .children(chapters_panel)
-            .children(chat_panel)
-            .children(queue_panel)
-            .children(related);
-        let player_inner = div()
-            .size_full()
-            .when(theater, |d| d.bg(black()))
-            .when(!theater, |d| d.rounded_xl().overflow_hidden())
-            .child(crate::ui::slot::player_slot(cx));
-        let player_box = div()
-            .relative()
-            .w(if theater { vp.width } else { primary_w })
-            .h(player_h)
-            .flex_none()
-            .when(full_height, |d| d.w_full().h_full())
-            .when(!theater, |d| d.child(self.ambient_glow.clone()))
-            .child(player_inner);
-
-        let body = if theater {
-            return page_scroll("watch-scroll", &self.scroll)
-                .flex_col()
-                .child(player_box)
-                .child(
-                    div()
-                        .flex()
-                        .flex_none()
-                        .gap_6()
-                        .px_6()
-                        .pb_24()
-                        .when(!two_col, |d| d.flex_col())
-                        .child(div().w(primary_w).flex_none().child(primary_info))
-                        .child(div().pt_3().child(secondary)),
-                )
-                .into_any_element();
+        let timed = self.comment_timed;
+        let timed_reached: std::sync::Arc<Vec<(f64, Comment)>> = if timed && comments_shown {
+            let now = player(cx).read(cx).time;
+            let mut stamped = self.stamped();
+            stamped.retain(|(t, _)| *t <= now + 0.5);
+            stamped.reverse();
+            std::sync::Arc::new(stamped)
         } else {
-            div()
+            std::sync::Arc::new(Vec::new())
+        };
+        let timed_meta = if timed && comments_shown {
+            let total = self.stamped().len();
+            let rlen = timed_reached.len();
+            Some((total, rlen, total.saturating_sub(rlen)))
+        } else {
+            None
+        };
+
+        let mut rel_items: Vec<Item> = Vec::new();
+        let mut rel_shorts: Vec<VideoItem> = Vec::new();
+        if !settings.hide_related {
+            if let Some(w) = &info {
+                for it in &w.related {
+                    match it {
+                        Item::Video(v) if store::is_filtered(v, &settings) => {}
+                        Item::Video(v) if v.is_short => rel_shorts.push(v.clone()),
+                        Item::Video(_) | Item::Playlist(_) => rel_items.push(it.clone()),
+                        Item::Channel(_) => {}
+                    }
+                }
+            }
+        }
+        let rel_items = std::sync::Arc::new(rel_items);
+        let rel_shorts = std::sync::Arc::new(rel_shorts);
+        let rel_thumb_w = settings.up_next_thumbnail_width;
+        let rel_thumb_size = size(px(rel_thumb_w as f32), px((rel_thumb_w * 9 / 16) as f32));
+        let rel_loading = self.related_more_loading;
+        let comments_loading = comments_ready.as_ref().is_some_and(|c| c.continuation.is_some()) && self.comments_more_loading;
+        let hide_related = settings.hide_related;
+        let hide_shorts = settings.hide_shorts;
+        let glow = self.ambient_glow.clone();
+        let weak = cx.entity().downgrade();
+
+        if split_two {
+            // Left column: Row 0 = player + info + comments header, then virtualized comment rows.
+            let mut left_rows = vec![WatchLeftRow::Hero];
+            if comments_shown {
+                if timed {
+                    for i in 0..timed_reached.len() {
+                        left_rows.push(WatchLeftRow::TimedComment(i));
+                    }
+                } else if let Some(c) = &comments_ready {
+                    for i in 0..c.comments.len() {
+                        left_rows.push(WatchLeftRow::Comment(i));
+                    }
+                }
+                if comments_loading {
+                    left_rows.push(WatchLeftRow::CommentsSpinner);
+                }
+            }
+            left_rows.push(WatchLeftRow::BottomPad);
+            sync_list_count(&self.scroll, left_rows.len());
+            let left_rows = std::sync::Arc::new(left_rows);
+            let comments_arc = comments_ready.clone();
+            let info_l = info.clone();
+            let weak_l = weak.clone();
+            let glow_l = glow.clone();
+            let timed_l = timed_reached.clone();
+
+            let left_list = list(self.scroll.clone(), move |index, _, cx| {
+                let row = &left_rows[index];
+                let Some(entity) = weak_l.upgrade() else { return div().into_any_element() };
+                match row {
+                    WatchLeftRow::Hero => entity.update(cx, |this, cx| {
+                        let p = pal(cx);
+                        let player_inner = div()
+                            .size_full()
+                            .rounded_xl()
+                            .overflow_hidden()
+                            .child(crate::ui::slot::player_slot(cx));
+                        let player_box = div()
+                            .relative()
+                            .w(primary_w)
+                            .h(player_h)
+                            .flex_none()
+                            .child(glow_l.clone())
+                            .child(player_inner);
+                        let primary_info: AnyElement = match (&this.info, &info_l) {
+                            (_, Some(w)) => div()
+                                .flex()
+                                .flex_col()
+                                .child(this.render_info(w, cx))
+                                .child(this.render_comments_header(w, timed_meta, cx))
+                                .into_any_element(),
+                            (Load::Error(e), _) => selectable_text("watch-err", tf!("Could not load video details: {0}", e)).py_4().text_color(p.text2).into_any_element(),
+                            _ => spinner(cx).into_any_element(),
+                        };
+                        div().flex().flex_col().w(primary_w).pt_6().child(player_box).child(primary_info).into_any_element()
+                    }),
+                    WatchLeftRow::Comment(i) => {
+                        let Some(c) = comments_arc.as_ref().and_then(|d| d.comments.get(*i)) else {
+                            return div().into_any_element();
+                        };
+                        let c = c.clone();
+                        entity.update(cx, |this, cx| div().w(primary_w).pb_6().child(this.render_comment(&c, false, cx)).into_any_element())
+                    }
+                    WatchLeftRow::TimedComment(i) => {
+                        let Some((t, c)) = timed_l.get(*i) else { return div().into_any_element() };
+                        let (t, c) = (*t, c.clone());
+                        entity.update(cx, |this, cx| div().w(primary_w).child(this.render_timed_comment_row(*i, t, &c, cx)).into_any_element())
+                    }
+                    WatchLeftRow::CommentsSpinner => div().w(primary_w).py_2().child(spinner(cx)).into_any_element(),
+                    WatchLeftRow::BottomPad => div().w(primary_w).h_24().into_any_element(),
+                    _ => div().into_any_element(),
+                }
+            })
+            .absolute()
+            .inset_0()
+            .pl_6()
+            .pr_2();
+
+            // Right column: Row 0 = chapters/chat/queue + related header, then virtualized related items.
+            let mut right_rows = vec![WatchRightRow::Hero];
+            if !hide_related {
+                for i in 0..rel_items.len() {
+                    right_rows.push(WatchRightRow::Item(i));
+                }
+                if !rel_shorts.is_empty() && !hide_shorts {
+                    right_rows.push(WatchRightRow::ShortsShelf);
+                }
+                if rel_loading {
+                    right_rows.push(WatchRightRow::Spinner);
+                }
+            }
+            right_rows.push(WatchRightRow::BottomPad);
+            sync_list_count(&self.related_scroll, right_rows.len());
+            let right_rows = std::sync::Arc::new(right_rows);
+            let rel_items_r = rel_items.clone();
+            let rel_shorts_r = rel_shorts.clone();
+            let weak_r = weak.clone();
+
+            let right_list = list(self.related_scroll.clone(), move |index, window, cx| {
+                match &right_rows[index] {
+                    WatchRightRow::Hero => {
+                        let Some(entity) = weak_r.upgrade() else { return div().into_any_element() };
+                        entity.update(cx, |this, cx| {
+                            let chapters_panel = this.render_chapters_panel(cx);
+                            let queue_panel = this.render_queue_panel(window, cx);
+                            let chat_panel = this.render_chat(Some(player_h), window, cx);
+                            let header = (!hide_related && this.info.ready().is_some()).then(|| this.render_related_header(cx));
+                            div()
+                                .flex()
+                                .flex_col()
+                                .w(side_w)
+                                .pt_6()
+                                .children(chapters_panel)
+                                .children(chat_panel)
+                                .children(queue_panel)
+                                .children(header)
+                                .into_any_element()
+                        })
+                    }
+                    WatchRightRow::Item(i) => rel_items_r
+                        .get(*i)
+                        .map(|it| div().w(side_w).child(Self::render_related_item(it, rel_thumb_size, cx)).into_any_element())
+                        .unwrap_or_else(|| div().into_any_element()),
+                    WatchRightRow::ShortsShelf => {
+                        let p = pal(cx);
+                        div()
+                            .w(side_w)
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .py_2()
+                            .child(div().flex().items_center().gap_2().child(icon("zap").text_color(p.accent)).child(div().font_weight(FontWeight::SEMIBOLD).child("Shorts")))
+                            .child(div().flex().gap_2().overflow_hidden().children(rel_shorts_r.iter().take(3).map(|v| shorts_card(v, px(126.), cx))))
+                            .into_any_element()
+                    }
+                    WatchRightRow::Spinner => div().w(side_w).py_2().child(spinner(cx)).into_any_element(),
+                    WatchRightRow::BottomPad => div().w(side_w).h_24().into_any_element(),
+                }
+            })
+            .absolute()
+            .inset_0()
+            .pl_2()
+            .pr_6();
+
+            return div()
+                .size_full()
                 .flex()
                 .justify_center()
-                .gap_6()
-                .px_6()
-                .pt_6()
-                .pb_24()
-                .when(!two_col, |d| d.flex_col())
-                .child(div().flex().flex_col().w(primary_w).flex_none().child(player_box).child(primary_info))
-                .child(secondary)
-        };
-        page_scroll("watch-scroll", &self.scroll).child(body).into_any_element()
+                .child(div().w(primary_w + px(32.)).h_full().min_h_0().flex_none().child(scroll_viewport("watch-scroll", &self.scroll, left_list, window, cx)))
+                .child(div().w(side_w + px(32.)).h_full().min_h_0().flex_none().child(scroll_viewport("watch-related-scroll", &self.related_scroll, right_list, window, cx)))
+                .into_any_element();
+        }
+
+        // Single-column (theater or narrow) virtualized list.
+        let mut rows = vec![WatchLeftRow::Hero];
+        if comments_shown {
+            if timed {
+                for i in 0..timed_reached.len() {
+                    rows.push(WatchLeftRow::TimedComment(i));
+                }
+            } else if let Some(c) = &comments_ready {
+                for i in 0..c.comments.len() {
+                    rows.push(WatchLeftRow::Comment(i));
+                }
+            }
+            if comments_loading {
+                rows.push(WatchLeftRow::CommentsSpinner);
+            }
+        }
+        rows.push(WatchLeftRow::SecondaryHero);
+        if !hide_related {
+            for i in 0..rel_items.len() {
+                rows.push(WatchLeftRow::Related(i));
+            }
+            if !rel_shorts.is_empty() && !hide_shorts {
+                rows.push(WatchLeftRow::ShortsShelf);
+            }
+            if rel_loading {
+                rows.push(WatchLeftRow::RelatedSpinner);
+            }
+        }
+        rows.push(WatchLeftRow::BottomPad);
+        sync_list_count(&self.scroll, rows.len());
+        let rows = std::sync::Arc::new(rows);
+        let comments_arc = comments_ready.clone();
+        let info_s = info.clone();
+        let col_w = if theater { vp.width } else { avail };
+        let body_list = list(self.scroll.clone(), move |index, window, cx| {
+            let Some(entity) = weak.upgrade() else { return div().into_any_element() };
+            match &rows[index] {
+                WatchLeftRow::Hero => entity.update(cx, |this, cx| {
+                    let p = pal(cx);
+                    let player_inner = div()
+                        .size_full()
+                        .when(theater, |d| d.bg(black()))
+                        .when(!theater, |d| d.rounded_xl().overflow_hidden())
+                        .child(crate::ui::slot::player_slot(cx));
+                    let player_box = div()
+                        .relative()
+                        .w(if theater { vp.width } else { primary_w })
+                        .h(player_h)
+                        .flex_none()
+                        .when(full_height, |d| d.w_full().h(vp.height - px(56.)))
+                        .when(!theater, |d| d.child(glow.clone()))
+                        .child(player_inner);
+                    let primary_info: AnyElement = match (&this.info, &info_s) {
+                        (_, Some(w)) => {
+                            let c = if !two_col && !this.comments_open {
+                                this.render_comments_card(w, cx)
+                            } else {
+                                this.render_comments_header(w, timed_meta, cx)
+                            };
+                            div().flex().flex_col().child(this.render_info(w, cx)).child(c).into_any_element()
+                        }
+                        (Load::Error(e), _) => selectable_text("watch-err", tf!("Could not load video details: {0}", e)).py_4().text_color(p.text2).into_any_element(),
+                        _ => spinner(cx).into_any_element(),
+                    };
+                    div()
+                        .flex()
+                        .flex_col()
+                        .w(col_w)
+                        .when(!theater, |d| d.px_6().pt_6())
+                        .child(player_box)
+                        .child(div().when(theater, |d| d.px_6()).child(primary_info))
+                        .into_any_element()
+                }),
+                WatchLeftRow::Comment(i) => {
+                    let Some(c) = comments_arc.as_ref().and_then(|d| d.comments.get(*i)) else {
+                        return div().into_any_element();
+                    };
+                    let c = c.clone();
+                    entity.update(cx, |this, cx| div().w(col_w).px_6().pb_6().child(this.render_comment(&c, false, cx)).into_any_element())
+                }
+                WatchLeftRow::TimedComment(i) => {
+                    let Some((t, c)) = timed_reached.get(*i) else { return div().into_any_element() };
+                    let (t, c) = (*t, c.clone());
+                    entity.update(cx, |this, cx| div().w(col_w).px_6().child(this.render_timed_comment_row(*i, t, &c, cx)).into_any_element())
+                }
+                WatchLeftRow::CommentsSpinner => div().w(col_w).px_6().py_2().child(spinner(cx)).into_any_element(),
+                WatchLeftRow::SecondaryHero => entity.update(cx, |this, cx| {
+                    let chapters_panel = this.render_chapters_panel(cx);
+                    let queue_panel = this.render_queue_panel(window, cx);
+                    let chat_panel = this.render_chat(None, window, cx);
+                    let header = (!hide_related && this.info.ready().is_some()).then(|| this.render_related_header(cx));
+                    div()
+                        .flex()
+                        .flex_col()
+                        .w(col_w)
+                        .px_6()
+                        .pt_4()
+                        .children(chapters_panel)
+                        .children(chat_panel)
+                        .children(queue_panel)
+                        .children(header)
+                        .into_any_element()
+                }),
+                WatchLeftRow::Related(i) => rel_items
+                    .get(*i)
+                    .map(|it| div().w(col_w).px_6().child(Self::render_related_item(it, rel_thumb_size, cx)).into_any_element())
+                    .unwrap_or_else(|| div().into_any_element()),
+                WatchLeftRow::ShortsShelf => {
+                    let p = pal(cx);
+                    div()
+                        .w(col_w)
+                        .px_6()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .py_2()
+                        .child(div().flex().items_center().gap_2().child(icon("zap").text_color(p.accent)).child(div().font_weight(FontWeight::SEMIBOLD).child("Shorts")))
+                        .child(div().flex().gap_2().overflow_hidden().children(rel_shorts.iter().take(3).map(|v| shorts_card(v, px(126.), cx))))
+                        .into_any_element()
+                }
+                WatchLeftRow::RelatedSpinner => div().w(col_w).px_6().py_2().child(spinner(cx)).into_any_element(),
+                WatchLeftRow::BottomPad => div().w(col_w).h_24().into_any_element(),
+            }
+        })
+        .absolute()
+        .inset_0();
+        scroll_viewport("watch-scroll", &self.scroll, body_list, window, cx).into_any_element()
     }
 }
 

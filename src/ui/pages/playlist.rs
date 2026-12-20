@@ -24,7 +24,7 @@ pub struct PlaylistPage {
     loading_more: bool,
     load_serial: u64,
     load_failed: bool,
-    scroll: ScrollHandle,
+    scroll: ListState,
     protected: bool,
     info: Option<PlaylistItem>,
     /// loaded through the signed-in account (continuations go there too)
@@ -122,7 +122,7 @@ impl PlaylistPage {
             loading_more: false,
             load_serial: 0,
             load_failed: false,
-            scroll: ScrollHandle::new(),
+            scroll: ListState::new(0, ListAlignment::Top, px(96.)),
             protected: false,
             info: None,
             authed: false,
@@ -502,14 +502,14 @@ impl Render for PlaylistPage {
             )
             .when_some(self.description.clone().filter(|d| !d.is_empty()), |d, desc| d.child(div().text_xs().text_color(p.text2).child(desc)));
 
-        let list: AnyElement = match &self.videos {
-            Load::Loading => spinner(cx).into_any_element(),
-            Load::Error(e) => error_state(e, cx).into_any_element(),
-            Load::Ready(v) if v.is_empty() => empty_state("list-video", "No videos in this playlist yet", "", cx).into_any_element(),
+        let right_col: AnyElement = match &self.videos {
+            Load::Loading => div().flex_1().flex().items_center().justify_center().child(spinner(cx)).into_any_element(),
+            Load::Error(e) => div().flex_1().child(error_state(e, cx)).into_any_element(),
+            Load::Ready(v) if v.is_empty() => div().flex_1().child(empty_state("list-video", "No videos in this playlist yet", "", cx)).into_any_element(),
             Load::Ready(_) => {
-                let shown = self.visible(cx);
+                let shown: std::sync::Arc<Vec<(usize, VideoItem)>> = std::sync::Arc::new(self.visible(cx).into_iter().map(|(i, v)| (i, v.clone())).collect());
                 let sort = self.sort;
-                let mut bar = div().flex().items_center().gap_2().pb_3().mb_1().border_b_1().border_color(p.border);
+                let mut bar = div().flex_none().flex().items_center().gap_2().pb_3().mb_1().border_b_1().border_color(p.border);
                 if let Some(f) = &self.filter {
                     bar = bar.child(
                         div()
@@ -528,83 +528,127 @@ impl Render for PlaylistPage {
                 for (k, label) in [(0u8, "Default"), (1, "Title"), (2, "Longest"), (3, "Shortest"), (4, "Channel")] {
                     bar = bar.child(chip(SharedString::from(format!("pl-sort-{k}")), t(label), sort == k, cx).on_click(cx.listener(move |this, _, _, cx| {
                         this.sort = k;
+                        this.scroll.reset(0);
                         cx.notify();
                     })));
                 }
-                let mut col = div().flex().flex_col().gap_1().flex_1().min_w_0().child(bar);
                 if shown.is_empty() {
-                    col = col.child(div().py_8().text_sm().text_color(p.text2).child(t("No videos match")));
-                }
-                let vs = &shown;
-                // a list of the user's own: local, or an account playlist the account can edit
-                // (its Favorites can be public, so it may not have been loaded through the account)
-                let account_favorites = matches!(&self.source, Source::Remote(id) if crate::ui::app::account_favorites_id(cx).as_ref() == Some(id));
-                let editable = local_id.is_some() || self.authed || account_favorites;
-                // saving to the list being shown makes no sense, so removing takes its place
-                let in_watch_later = self.is_watch_later();
-                for (i, v) in vs.iter().map(|(i, v)| (*i, v)) {
-                    let extra = if editable {
-                        let (page, rid) = (cx.entity().downgrade(), v.id.clone());
-                        let label = if in_watch_later { "Remove from Watch later" } else { "Remove from playlist" };
-                        MenuExtra {
-                            items: vec![crate::ui::app::MenuItem::new("list-x", t(label), move |_, cx| {
-                                let _ = page.update(cx, |this, cx| this.remove_video(rid.clone(), cx));
-                            })],
-                            replaces_watch_later: in_watch_later,
-                        }
-                    } else {
-                        MenuExtra::default()
-                    };
-                    let row = div()
+                    div()
+                        .flex_1()
+                        .min_w_0()
                         .flex()
-                        .items_center()
-                        .gap_2()
-                        .child(div().w_6().text_sm().text_color(p.text2).text_center().child((i + 1).to_string()))
-                        .child(div().flex_1().min_w_0().child(compact_row_with(
-                            v,
-                            false,
-                            Some({
-                                let entity = cx.entity().downgrade();
-                                Arc::new(move |window: &mut Window, cx: &mut App| {
-                                    if let Some(e) = entity.upgrade() {
-                                        e.update(cx, |page, cx| page.play(false, i, window, cx));
-                                    }
-                                })
-                            }),
-                            extra,
-                            cx,
-                        )))
-                        .when_some(local_id, |d, lid| {
-                            let (a, b, c) = (v.id.clone(), v.id.clone(), v.id.clone());
-                            d.child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .child(icon_button(SharedString::from(format!("up-{i}")), "chevron-up", cx).size_7().on_click(cx.listener(move |this, _, _, cx| {
-                                        store::playlist_move(lid, &a, -1);
-                                        this.reload_local();
-                                        cx.notify();
-                                    })))
-                                    .child(icon_button(SharedString::from(format!("dn-{i}")), "chevron-down", cx).size_7().on_click(cx.listener(move |this, _, _, cx| {
-                                        store::playlist_move(lid, &b, 1);
-                                        this.reload_local();
-                                        cx.notify();
-                                    }))),
-                            )
-                            .child(icon_button(SharedString::from(format!("rm-{i}")), "trash-2", cx).on_click(cx.listener(move |this, _, _, cx| {
-                                store::playlist_remove(lid, &c);
-                                this.reload_local();
-                                cx.notify();
-                            })))
-                        });
-                    col = col.child(row);
+                        .flex_col()
+                        .child(bar)
+                        .child(div().py_8().text_sm().text_color(p.text2).child(t("No videos match")))
+                        .into_any_element()
+                } else {
+                    let account_favorites = matches!(&self.source, Source::Remote(id) if crate::ui::app::account_favorites_id(cx).as_ref() == Some(id));
+                    let editable = local_id.is_some() || self.authed || account_favorites;
+                    let in_watch_later = self.is_watch_later();
+                    let loading_more = self.loading_more;
+                    let total_rows = shown.len() + usize::from(loading_more) + 1;
+                    let old_count = self.scroll.item_count();
+                    if total_rows != old_count {
+                        let shared = old_count.min(total_rows);
+                        self.scroll.splice(shared..old_count, total_rows - shared);
+                    }
+                    let weak = cx.entity().downgrade();
+                    let count = shown.len();
+                    let vlist = list(self.scroll.clone(), move |index, _, cx| {
+                        if index < count {
+                            let p = pal(cx);
+                            let (i, v) = &shown[index];
+                            let i = *i;
+                            let extra = if editable {
+                                let (page, rid) = (weak.clone(), v.id.clone());
+                                let label = if in_watch_later { "Remove from Watch later" } else { "Remove from playlist" };
+                                MenuExtra {
+                                    items: vec![crate::ui::app::MenuItem::new("list-x", t(label), move |_, cx| {
+                                        let _ = page.update(cx, |this, cx| this.remove_video(rid.clone(), cx));
+                                    })],
+                                    replaces_watch_later: in_watch_later,
+                                }
+                            } else {
+                                MenuExtra::default()
+                            };
+                            let play_page = weak.clone();
+                            let mut row = div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .pb_1()
+                                .child(div().w_6().text_sm().text_color(p.text2).text_center().child((i + 1).to_string()))
+                                .child(div().flex_1().min_w_0().child(compact_row_with(
+                                    v,
+                                    false,
+                                    Some(Arc::new(move |window: &mut Window, cx: &mut App| {
+                                        let _ = play_page.update(cx, |page, cx| page.play(false, i, window, cx));
+                                    })),
+                                    extra,
+                                    cx,
+                                )));
+                            if let Some(lid) = local_id {
+                                let (a, b, c) = (v.id.clone(), v.id.clone(), v.id.clone());
+                                let (w1, w2, w3) = (weak.clone(), weak.clone(), weak.clone());
+                                row = row
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .child(icon_button(SharedString::from(format!("up-{i}")), "chevron-up", cx).size_7().on_click(move |_, _, cx| {
+                                                let _ = w1.update(cx, |this, cx| {
+                                                    store::playlist_move(lid, &a, -1);
+                                                    this.reload_local();
+                                                    cx.notify();
+                                                });
+                                            }))
+                                            .child(icon_button(SharedString::from(format!("dn-{i}")), "chevron-down", cx).size_7().on_click(move |_, _, cx| {
+                                                let _ = w2.update(cx, |this, cx| {
+                                                    store::playlist_move(lid, &b, 1);
+                                                    this.reload_local();
+                                                    cx.notify();
+                                                });
+                                            })),
+                                    )
+                                    .child(icon_button(SharedString::from(format!("rm-{i}")), "trash-2", cx).on_click(move |_, _, cx| {
+                                        let _ = w3.update(cx, |this, cx| {
+                                            store::playlist_remove(lid, &c);
+                                            this.reload_local();
+                                            cx.notify();
+                                        });
+                                    }));
+                            }
+                            return row.into_any_element();
+                        }
+                        if loading_more && index == count {
+                            return div().py_4().flex().justify_center().child(spinner(cx)).into_any_element();
+                        }
+                        div().h_24().into_any_element()
+                    })
+                    .absolute()
+                    .inset_0();
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .h_full()
+                        .min_h_0()
+                        .flex()
+                        .flex_col()
+                        .child(bar)
+                        .child(div().relative().flex_1().min_h_0().child(scroll_viewport("pl-scroll", &self.scroll, vlist, window, cx)))
+                        .into_any_element()
                 }
-                if self.loading_more {
-                    col = col.child(spinner(cx));
-                }
-                col.into_any_element()
             }
         };
-        page_scroll("pl-scroll", &self.scroll).child(div().flex().items_start().gap_6().px_6().pt_6().pb_24().child(header).child(list))
+        div()
+            .size_full()
+            .flex()
+            .items_start()
+            .gap_6()
+            .px_6()
+            .pt_6()
+            .child(div().flex_none().max_h_full().overflow_y_scroll().pb_6().child(header))
+            .child(right_col)
+            .into_any_element()
     }
 }
