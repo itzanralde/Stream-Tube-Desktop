@@ -647,7 +647,7 @@ impl Render for PlaylistPage {
             .gap_6()
             .px_6()
             .pt_6()
-            .child(div().flex_none().max_h_full().overflow_y_scroll().pb_6().child(header))
+            .child(div().id("pl-header").flex_none().max_h_full().overflow_y_scroll().pb_6().child(header))
             .child(right_col)
             .into_any_element()
     }
