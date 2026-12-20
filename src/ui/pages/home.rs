@@ -147,9 +147,32 @@ fn recently_uploaded() -> anyhow::Result<Vec<Item>> {
         .collect())
 }
 
+/// How many regular videos to reveal per batch on the Home feed so thumbnails
+/// load smoothly instead of dumping dozens of cards at once.
+const FEED_BATCH: usize = 12;
+
+fn take_batch(pool: &mut Vec<Item>, limit: usize) -> Vec<Item> {
+    let mut batch = Vec::new();
+    let mut regular = 0usize;
+    let mut i = 0usize;
+    while i < pool.len() && regular < limit {
+        let is_short = matches!(&pool[i], Item::Video(v) if v.is_short);
+        let item = pool.remove(i);
+        if !is_short {
+            regular += 1;
+        }
+        batch.push(item);
+        // i stays the same since we removed pool[i]
+        let _ = i;
+        i = 0;
+    }
+    batch
+}
+
 pub struct HomePage {
     chip: usize,
     items: Load<Arc<Vec<Item>>>,
+    pending: Vec<Item>,
     continuation: Option<String>,
     loading_more: bool,
     empty_pages: u8,
@@ -250,6 +273,7 @@ impl HomePage {
         let mut s = Self {
             chip,
             items: Load::Loading,
+            pending: Vec::new(),
             continuation: None,
             loading_more: false,
             empty_pages: 0,
@@ -271,6 +295,7 @@ impl HomePage {
 
     fn load(&mut self, cx: &mut Context<Self>) {
         self.items = Load::Loading;
+        self.pending.clear();
         self.continuation = None;
         self.loading_more = false;
         self.empty_pages = 0;
@@ -402,13 +427,19 @@ impl HomePage {
                         if chip == 0 && !items.is_empty() {
                             save_home(&items);
                         }
-                        this.items = Load::Ready(Arc::new(items));
+                        let mut pool = items;
+                        let first = if chip == 0 { take_batch(&mut pool, FEED_BATCH) } else { std::mem::take(&mut pool) };
+                        this.pending = pool;
+                        this.items = Load::Ready(Arc::new(first));
                         this.continuation = cont;
                     }
                     Err(e) => {
                         if chip == 0 {
                             if let Some(items) = cached_home() {
-                                this.items = Load::Ready(Arc::new(items));
+                                let mut pool = items;
+                                let first = take_batch(&mut pool, FEED_BATCH);
+                                this.pending = pool;
+                                this.items = Load::Ready(Arc::new(first));
                                 this.continuation = None;
                                 cx.notify();
                                 return;
@@ -425,6 +456,33 @@ impl HomePage {
     }
 
     fn load_more(&mut self, cx: &mut Context<Self>) {
+        // Serve the next batch of 12 immediately from the buffered pool without waiting on the network.
+        if !self.pending.is_empty() {
+            let next = take_batch(&mut self.pending, FEED_BATCH);
+            if let Some(items) = self.items.ready_mut() {
+                let list = Arc::make_mut(items);
+                let mut seen: std::collections::HashSet<String> = list
+                    .iter()
+                    .filter_map(|i| match i {
+                        Item::Video(v) => Some(v.id.clone()),
+                        _ => None,
+                    })
+                    .collect();
+                for it in next {
+                    match &it {
+                        Item::Video(v) => {
+                            if seen.insert(v.id.clone()) {
+                                list.push(it);
+                            }
+                        }
+                        _ => list.push(it),
+                    }
+                }
+            }
+            self.loading_more = false;
+            cx.notify();
+            return;
+        }
         let Some(tok) = self.continuation.clone() else {
             self.loading_more = false;
             return;
@@ -500,19 +558,24 @@ impl HomePage {
                                 _ => None,
                             })
                             .collect();
+                        let mut fresh = Vec::new();
                         for it in p.items {
                             match &it {
                                 Item::Video(v) => {
                                     if seen.insert(v.id.clone()) {
-                                        list.push(it);
-                                        added += 1;
+                                        fresh.push(it);
                                     }
                                 }
-                                _ => {
-                                    list.push(it);
-                                    added += 1;
-                                }
+                                _ => fresh.push(it),
                             }
+                        }
+                        added = fresh.len();
+                        if chip == 0 {
+                            let batch = take_batch(&mut fresh, FEED_BATCH);
+                            list.extend(batch);
+                            this.pending = fresh;
+                        } else {
+                            list.extend(fresh);
                         }
                     }
                     if added > 0 {
@@ -642,7 +705,7 @@ impl Render for HomePage {
             Load::Ready(items) => {
                 let items = items.clone();
                 let mut rows = feed_rows(&items, &s, columns, width, rem, cx);
-                if rows.is_empty() && self.continuation.is_none() {
+                if rows.is_empty() && self.pending.is_empty() && self.continuation.is_none() {
                     message(empty_state("tv", "Nothing here yet", "", cx).into_any_element())
                 } else {
                     if self.loading_more {
@@ -653,7 +716,7 @@ impl Render for HomePage {
                         *gap += rem * 6.0;
                     }
                     let changed = self.sync_rows(rows, card_width, rem, window, cx);
-                    if !changed && !self.loading_more && self.continuation.is_some() && near_bottom(&self.scroll, 900.0) {
+                    if !changed && !self.loading_more && (!self.pending.is_empty() || self.continuation.is_some()) && near_bottom(&self.scroll, 900.0) {
                         self.loading_more = true;
                         cx.defer_in_entity(|page, cx| page.load_more(cx));
                         cx.notify();

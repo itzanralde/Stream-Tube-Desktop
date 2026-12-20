@@ -457,11 +457,40 @@ fn avatar_cache() -> &'static parking_lot::Mutex<std::collections::HashMap<Strin
     })
 }
 
+fn parallel_lookup<T: Sync, R: Send>(items: &[T], max_workers: usize, f: impl Fn(&T) -> Vec<R> + Sync) -> Vec<R> {
+    if items.is_empty() {
+        return Vec::new();
+    }
+    let workers = items.len().min(max_workers.max(1));
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|s| {
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                let next = &next;
+                let f = &f;
+                s.spawn(move || {
+                    let mut out = Vec::new();
+                    loop {
+                        let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if idx >= items.len() {
+                            break;
+                        }
+                        out.extend(f(&items[idx]));
+                    }
+                    out
+                })
+            })
+            .collect();
+        handles.into_iter().filter_map(|h| h.join().ok()).flatten().collect()
+    })
+}
+
 fn fill_avatars(page: &mut Page) {
     let cache = avatar_cache();
     let mut dirty = false;
 
     // Step 1: Resolve exact `channel_id` by unique `video_id` for videos missing `channel_id`.
+    // Bounded to 4 concurrent workers so we don't choke zapret/YouTube with dozens of parallel calls.
     let need_owner: Vec<String> = {
         let c = cache.lock();
         let mut missing = Vec::new();
@@ -477,17 +506,11 @@ fn fill_avatars(page: &mut Page) {
         missing
     };
     if !need_owner.is_empty() {
-        let found: Vec<(String, String)> = std::thread::scope(|s| {
-            let mut handles = Vec::new();
-            for vid in &need_owner {
-                handles.push(s.spawn(move || match crate::api::innertube::video_owner(vid) {
-                    Ok(Some(cid)) => vec![(format!("vid:{vid}"), cid)],
-                    // Remember misses too so the same video isn't queried on every scroll.
-                    Ok(None) => vec![(format!("vid:{vid}"), String::new())],
-                    Err(_) => vec![],
-                }));
-            }
-            handles.into_iter().filter_map(|h| h.join().ok()).flatten().collect()
+        let found = parallel_lookup(&need_owner, 4, |vid| match crate::api::innertube::video_owner(vid) {
+            Ok(Some(cid)) => vec![(format!("vid:{vid}"), cid)],
+            // Remember misses too so the same video isn't queried on every scroll.
+            Ok(None) => vec![(format!("vid:{vid}"), String::new())],
+            Err(_) => vec![],
         });
         if !found.is_empty() {
             let mut c = cache.lock();
@@ -509,7 +532,7 @@ fn fill_avatars(page: &mut Page) {
         }
     }
 
-    // Step 2: Seed & fetch avatars strictly by unique `channel_id`.
+    // Step 2: Seed & fetch avatars strictly by unique `channel_id` (max 4 concurrent workers).
     let by_id: Vec<String> = {
         let mut c = cache.lock();
         for s in crate::store::subscriptions() {
@@ -536,18 +559,12 @@ fn fill_avatars(page: &mut Page) {
         by_id
     };
     if !by_id.is_empty() {
-        let found: Vec<(String, String)> = std::thread::scope(|s| {
-            let mut handles = Vec::new();
-            for id in &by_id {
-                handles.push(s.spawn(move || {
-                    crate::api::innertube::channel_avatar(id)
-                        .ok()
-                        .flatten()
-                        .map(|a| vec![(format!("id:{id}"), a)])
-                        .unwrap_or_default()
-                }));
-            }
-            handles.into_iter().filter_map(|h| h.join().ok()).flatten().collect()
+        let found = parallel_lookup(&by_id, 4, |id| {
+            crate::api::innertube::channel_avatar(id)
+                .ok()
+                .flatten()
+                .map(|a| vec![(format!("id:{id}"), a)])
+                .unwrap_or_default()
         });
         if !found.is_empty() {
             let mut c = cache.lock();
