@@ -974,6 +974,29 @@ fn tab_kind(tab: &Value, title: &str) -> String {
         })
 }
 
+/// Looks up the exact owning channel ID (`UC...`) for a single video ID.
+/// Used when TV feed tiles omit `browseEndpoint`, so we never guess by channel name.
+pub fn video_owner(video_id: &str) -> Result<Option<String>> {
+    let response = call_with_context(
+        "player",
+        json!({ "videoId": video_id }),
+        json!({ "client": { "clientName": "WEB", "clientVersion": WEB_VERSION } }),
+    )?;
+    let details = response.get("videoDetails");
+    let matches_video = details
+        .and_then(|d| d.get("videoId"))
+        .and_then(Value::as_str)
+        .is_some_and(|id| id == video_id);
+    if !matches_video {
+        return Ok(None);
+    }
+    Ok(details
+        .and_then(|d| d.get("channelId"))
+        .and_then(Value::as_str)
+        .filter(|id| id.starts_with("UC"))
+        .map(str::to_string))
+}
+
 /// Just a channel's avatar, for feeds whose items don't include one.
 pub fn channel_avatar(channel_id: &str) -> Result<Option<String>> {
     let r = browse(channel_id, None)?;
@@ -987,6 +1010,7 @@ pub fn channel_avatar(channel_id: &str) -> Result<Option<String>> {
 }
 
 /// Finds a channel by its exact display name: (channel id, avatar).
+#[allow(dead_code)]
 pub fn channel_by_name(name: &str) -> Result<Option<(String, Option<String>)>> {
     let page = search(name, &SearchFilter { kind: 2, ..Default::default() })?;
     let want = name.trim().to_lowercase();

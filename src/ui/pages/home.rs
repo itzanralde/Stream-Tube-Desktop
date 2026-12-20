@@ -49,7 +49,7 @@ fn feed_source() -> &'static str {
 
 /// Bumped when the cached items change shape (a new field, a different reading of a
 /// tile), so a feed cached by an older version is not shown.
-const CACHE_VERSION: i64 = 2;
+const CACHE_VERSION: i64 = 3;
 
 /// The home feed from the last session, shown at once when the app starts while
 /// the new one loads. Kept for three days.
@@ -152,6 +152,7 @@ pub struct HomePage {
     items: Load<Arc<Vec<Item>>>,
     continuation: Option<String>,
     loading_more: bool,
+    empty_pages: u8,
     scroll: ListState,
     chip_scroll: ScrollHandle,
     rows: Arc<Vec<FeedRow>>,
@@ -251,6 +252,7 @@ impl HomePage {
             items: Load::Loading,
             continuation: None,
             loading_more: false,
+            empty_pages: 0,
             scroll: ListState::new(0, ListAlignment::Top, px(0.)),
             chip_scroll: ScrollHandle::new(),
             rows: Arc::default(),
@@ -271,6 +273,7 @@ impl HomePage {
         self.items = Load::Loading;
         self.continuation = None;
         self.loading_more = false;
+        self.empty_pages = 0;
         self.scroll.reset(0);
         self.rows = Arc::default();
         self.serial += 1;
@@ -427,8 +430,9 @@ impl HomePage {
             return;
         };
         let serial = self.serial;
+        let chip = self.chip;
         cx.spawn(async move |this, cx| {
-            let res = blocking(move || {
+            let fetch_page = move |tok: &str| -> anyhow::Result<Page> {
                 if let Some(t) = tok.strip_prefix(WEB) {
                     return crate::api::web::browse_continue(t).map(|mut p| {
                         p.continuation = p.continuation.map(|c| format!("{WEB}{c}"));
@@ -446,8 +450,38 @@ impl HomePage {
                         p.continuation = p.continuation.map(|c| format!("{ACCOUNT}{c}"));
                         p
                     }),
-                    None => innertube::browse_continue(&tok),
+                    None => innertube::browse_continue(tok),
                 }
+            };
+            let res = blocking(move || -> anyhow::Result<Page> {
+                // Retry once on transient network/proxy errors before giving up.
+                let mut page = match fetch_page(&tok) {
+                    Ok(p) => p,
+                    Err(_) => {
+                        std::thread::sleep(std::time::Duration::from_millis(500));
+                        fetch_page(&tok)?
+                    }
+                };
+                // On Home (chip 0), when YouTube ends a continuation chain after ~5–7 pages,
+                // request a fresh recommendations page so the feed keeps scrolling.
+                if chip == 0 && page.continuation.is_none() {
+                    if tok.starts_with(WEB) && crate::api::web::connected() {
+                        if let Ok(fresh) = crate::api::web::home() {
+                            if !fresh.items.is_empty() {
+                                page.items.extend(fresh.items);
+                                page.continuation = fresh.continuation.map(|c| format!("{WEB}{c}"));
+                            }
+                        }
+                    } else if tok.starts_with(ACCOUNT) && crate::api::auth::signed_in() {
+                        if let Ok(fresh) = crate::api::auth::home() {
+                            if !fresh.items.is_empty() {
+                                page.items.extend(fresh.items);
+                                page.continuation = fresh.continuation.map(|c| format!("{ACCOUNT}{c}"));
+                            }
+                        }
+                    }
+                }
+                Ok(page)
             })
             .await;
             let _ = this.update(cx, |this, cx| {
@@ -456,12 +490,48 @@ impl HomePage {
                 }
                 this.loading_more = false;
                 if let Ok(p) = res {
+                    let mut added = 0usize;
                     if let Some(items) = this.items.ready_mut() {
-                        Arc::make_mut(items).extend(p.items);
+                        let list = Arc::make_mut(items);
+                        let mut seen: std::collections::HashSet<String> = list
+                            .iter()
+                            .filter_map(|i| match i {
+                                Item::Video(v) => Some(v.id.clone()),
+                                _ => None,
+                            })
+                            .collect();
+                        for it in p.items {
+                            match &it {
+                                Item::Video(v) => {
+                                    if seen.insert(v.id.clone()) {
+                                        list.push(it);
+                                        added += 1;
+                                    }
+                                }
+                                _ => {
+                                    list.push(it);
+                                    added += 1;
+                                }
+                            }
+                        }
                     }
-                    this.continuation = p.continuation;
+                    if added > 0 {
+                        this.empty_pages = 0;
+                        this.continuation = p.continuation;
+                    } else {
+                        this.empty_pages = this.empty_pages.saturating_add(1);
+                        if this.empty_pages >= 3 {
+                            this.continuation = None;
+                        } else {
+                            this.continuation = p.continuation;
+                        }
+                    }
                 } else {
-                    this.continuation = None;
+                    // Keep the continuation for one retry on transient failures.
+                    this.empty_pages = this.empty_pages.saturating_add(1);
+                    if this.empty_pages >= 2 {
+                        this.continuation = None;
+                    }
                 }
                 cx.notify();
             });

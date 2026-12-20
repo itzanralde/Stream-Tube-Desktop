@@ -442,62 +442,48 @@ fn fetch_account(token: &str) -> Result<Account> {
     Ok(Account { name, handle, avatar })
 }
 
-/// Channel id -> avatar url, kept across launches. TV feed tiles carry no
-/// channel avatar, so they are filled in from here.
+/// Channel avatar & video-owner cache, kept across launches. TV feed tiles carry no
+/// channel avatar (and sometimes omit `channel_id`), so they are filled in strictly
+/// by unique `id:<channel_id>` and `vid:<video_id>` keys — NEVER by display name,
+/// which previously mixed up channels sharing a name (e.g. two "Glitch" channels).
 fn avatar_cache() -> &'static parking_lot::Mutex<std::collections::HashMap<String, String>> {
     static CACHE: std::sync::OnceLock<parking_lot::Mutex<std::collections::HashMap<String, String>>> = std::sync::OnceLock::new();
     CACHE.get_or_init(|| {
-        let saved = crate::store::kv_get("channel_avatar_cache").and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
+        let mut saved: std::collections::HashMap<String, String> =
+            crate::store::kv_get("channel_avatar_cache").and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
+        // Purge any legacy poisoned "name:..." entries from older builds.
+        saved.retain(|k, _| k.starts_with("id:") || k.starts_with("vid:"));
         parking_lot::Mutex::new(saved)
     })
 }
 
-/// Keys in the avatar cache: "id:<channel id>" -> avatar url and
-/// "name:<lowercase name>" -> "<channel id>|<avatar url>".
-fn name_key(n: &str) -> String {
-    format!("name:{}", n.trim().to_lowercase())
-}
-
 fn fill_avatars(page: &mut Page) {
     let cache = avatar_cache();
-    // what still needs a lookup: by id when we have one, otherwise by name
-    let (by_id, by_name): (Vec<String>, Vec<String>) = {
-        let mut c = cache.lock();
-        for s in crate::store::subscriptions() {
-            if let Some(a) = s.avatar {
-                c.entry(format!("id:{}", s.channel_id)).or_insert_with(|| a.clone());
-                c.entry(name_key(&s.name)).or_insert(format!("{}|{a}", s.channel_id));
-            }
-        }
-        let (mut by_id, mut by_name) = (Vec::new(), Vec::new());
+    let mut dirty = false;
+
+    // Step 1: Resolve exact `channel_id` by unique `video_id` for videos missing `channel_id`.
+    let need_owner: Vec<String> = {
+        let c = cache.lock();
+        let mut missing = Vec::new();
         for it in &page.items {
             let Item::Video(v) = it else { continue };
-            match (&v.channel_id, &v.channel_avatar) {
-                (Some(id), Some(a)) => {
-                    c.entry(format!("id:{id}")).or_insert_with(|| a.clone());
+            if v.channel_id.is_none() && !v.id.is_empty() {
+                let vk = format!("vid:{}", v.id);
+                if !c.contains_key(&vk) && !missing.contains(&v.id) {
+                    missing.push(v.id.clone());
                 }
-                (Some(id), None) if !c.contains_key(&format!("id:{id}")) && !by_id.contains(id) => by_id.push(id.clone()),
-                (None, _) if !v.channel_name.is_empty() && !c.contains_key(&name_key(&v.channel_name)) && !by_name.contains(&v.channel_name) => {
-                    by_name.push(v.channel_name.clone())
-                }
-                _ => {}
             }
         }
-        (by_id, by_name)
+        missing
     };
-    if !by_id.is_empty() || !by_name.is_empty() {
+    if !need_owner.is_empty() {
         let found: Vec<(String, String)> = std::thread::scope(|s| {
             let mut handles = Vec::new();
-            for id in &by_id {
-                handles.push(s.spawn(move || {
-                    crate::api::innertube::channel_avatar(id).ok().flatten().map(|a| vec![(format!("id:{id}"), a)]).unwrap_or_default()
-                }));
-            }
-            for name in &by_name {
-                handles.push(s.spawn(move || match crate::api::innertube::channel_by_name(name) {
-                    Ok(Some((id, Some(a)))) => vec![(name_key(name), format!("{id}|{a}")), (format!("id:{id}"), a)],
-                    // remember misses too, so the same name isn't searched on every load
-                    Ok(_) => vec![(name_key(name), String::new())],
+            for vid in &need_owner {
+                handles.push(s.spawn(move || match crate::api::innertube::video_owner(vid) {
+                    Ok(Some(cid)) => vec![(format!("vid:{vid}"), cid)],
+                    // Remember misses too so the same video isn't queried on every scroll.
+                    Ok(None) => vec![(format!("vid:{vid}"), String::new())],
                     Err(_) => vec![],
                 }));
             }
@@ -505,19 +491,85 @@ fn fill_avatars(page: &mut Page) {
         });
         if !found.is_empty() {
             let mut c = cache.lock();
-            // kept across launches, so bounded
-            if c.len() > 5000 {
-                c.retain(|k, v| k.starts_with("id:") && !v.is_empty());
-                if c.len() > 5000 {
-                    c.clear();
-                }
-            }
             c.extend(found);
-            if let Ok(s) = serde_json::to_string(&*c) {
-                crate::store::kv_set("channel_avatar_cache", &s);
+            dirty = true;
+        }
+    }
+
+    // Apply cached exact video_id -> channel_id mappings before avatar lookups.
+    {
+        let c = cache.lock();
+        for it in page.items.iter_mut() {
+            let Item::Video(v) = it else { continue };
+            if v.channel_id.is_none() {
+                if let Some(cid) = c.get(&format!("vid:{}", v.id)).filter(|s| !s.is_empty()) {
+                    v.channel_id = Some(cid.clone());
+                }
             }
         }
     }
+
+    // Step 2: Seed & fetch avatars strictly by unique `channel_id`.
+    let by_id: Vec<String> = {
+        let mut c = cache.lock();
+        for s in crate::store::subscriptions() {
+            if let Some(a) = s.avatar {
+                c.entry(format!("id:{}", s.channel_id)).or_insert(a);
+            }
+        }
+        let mut by_id = Vec::new();
+        for it in &page.items {
+            let Item::Video(v) = it else { continue };
+            match (&v.channel_id, &v.channel_avatar) {
+                (Some(id), Some(a)) if !a.is_empty() => {
+                    c.entry(format!("id:{id}")).or_insert_with(|| a.clone());
+                }
+                (Some(id), None) => {
+                    let ik = format!("id:{id}");
+                    if !c.contains_key(&ik) && !by_id.contains(id) {
+                        by_id.push(id.clone());
+                    }
+                }
+                _ => {}
+            }
+        }
+        by_id
+    };
+    if !by_id.is_empty() {
+        let found: Vec<(String, String)> = std::thread::scope(|s| {
+            let mut handles = Vec::new();
+            for id in &by_id {
+                handles.push(s.spawn(move || {
+                    crate::api::innertube::channel_avatar(id)
+                        .ok()
+                        .flatten()
+                        .map(|a| vec![(format!("id:{id}"), a)])
+                        .unwrap_or_default()
+                }));
+            }
+            handles.into_iter().filter_map(|h| h.join().ok()).flatten().collect()
+        });
+        if !found.is_empty() {
+            let mut c = cache.lock();
+            c.extend(found);
+            dirty = true;
+        }
+    }
+
+    if dirty {
+        let mut c = cache.lock();
+        if c.len() > 8000 {
+            c.retain(|k, v| (k.starts_with("id:") || k.starts_with("vid:")) && !v.is_empty());
+            if c.len() > 8000 {
+                c.clear();
+            }
+        }
+        if let Ok(s) = serde_json::to_string(&*c) {
+            crate::store::kv_set("channel_avatar_cache", &s);
+        }
+    }
+
+    // Step 3: Fill missing avatars strictly by `id:<channel_id>`.
     let c = cache.lock();
     for it in page.items.iter_mut() {
         let Item::Video(v) = it else { continue };
@@ -525,10 +577,7 @@ fn fill_avatars(page: &mut Page) {
             continue;
         }
         if let Some(id) = &v.channel_id {
-            v.channel_avatar = c.get(&format!("id:{id}")).cloned();
-        } else if let Some((id, a)) = c.get(&name_key(&v.channel_name)).and_then(|e| e.split_once('|')) {
-            v.channel_id = Some(id.to_string());
-            v.channel_avatar = Some(a.to_string());
+            v.channel_avatar = c.get(&format!("id:{id}")).filter(|s| !s.is_empty()).cloned();
         }
     }
 }
