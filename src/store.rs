@@ -544,7 +544,8 @@ pub fn sync_account_filters() {
 /// or toggling Incognito.
 pub fn on_account_changed() {
     let next = compute_account_scope();
-    *ACTIVE_SCOPE.get_or_init(|| RwLock::new(next.clone())).write() = next;
+    let init = next.clone();
+    *ACTIVE_SCOPE.get_or_init(|| RwLock::new(init)).write() = next;
     sync_account_filters();
     bump_generation();
 }
