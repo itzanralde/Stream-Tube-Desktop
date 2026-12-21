@@ -792,13 +792,13 @@ fn save_history(cx: &mut App) {
         })
         .collect();
     if let Ok(s) = serde_json::to_string(&saved) {
-        store::kv_set(HISTORY_KEY, &s);
+        store::user_kv_set(HISTORY_KEY, &s);
     }
 }
 
 /// Loads the saved download list at startup.
 pub fn load_history(cx: &mut App) {
-    let Some(raw) = store::kv_get(HISTORY_KEY) else { return };
+    let Some(raw) = store::user_kv_get(HISTORY_KEY) else { return };
     let Ok(saved) = serde_json::from_str::<Vec<Saved>>(&raw) else { return };
     let d = cx.default_global::<Downloads>();
     let mut jobs = d.jobs.lock();
@@ -817,6 +817,16 @@ pub fn load_history(cx: &mut App) {
             cancel: Arc::new(AtomicBool::new(false)),
         });
     }
+}
+
+/// Replaces finished/failed downloads in memory with the active account's saved list
+/// while preserving any in-progress downloads.
+pub fn reload_history(cx: &mut App) {
+    {
+        let d = cx.default_global::<Downloads>();
+        d.jobs.lock().retain(|j| !matches!(j.status, JobStatus::Done(_) | JobStatus::Failed(_)));
+    }
+    load_history(cx);
 }
 
 // ── FFmpeg (joins separate video and audio streams) ──

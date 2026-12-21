@@ -57,7 +57,7 @@ fn cached_home() -> Option<Vec<Item>> {
     if crate::incognito::active() {
         return None;
     }
-    let v: serde_json::Value = serde_json::from_str(&store::kv_get("home_cache")?).ok()?;
+    let v: serde_json::Value = serde_json::from_str(&store::user_kv_get("home_cache")?).ok()?;
     if v.get("version").and_then(serde_json::Value::as_i64) != Some(CACHE_VERSION)
         || v.get("source")?.as_str()? != feed_source()
         || crate::api::json::now() - v.get("at")?.as_i64()? > 3 * 24 * 3600
@@ -78,7 +78,7 @@ fn save_home(items: &[Item]) {
         "at": crate::api::json::now(),
         "items": items.iter().take(60).collect::<Vec<_>>(),
     });
-    store::kv_set("home_cache", &v.to_string());
+    store::user_kv_set("home_cache", &v.to_string());
 }
 
 /// The "Recently uploaded" chip (after All and the Explore categories).

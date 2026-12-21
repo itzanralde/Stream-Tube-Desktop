@@ -25,6 +25,7 @@ pub fn set(on: bool) -> bool {
     }
     crate::store::bump_history_recording_revision();
     crate::api::streams::clear_cache();
+    crate::store::on_account_changed();
     true
 }
 

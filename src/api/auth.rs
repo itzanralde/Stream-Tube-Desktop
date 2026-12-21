@@ -135,13 +135,16 @@ pub fn account() -> Option<Account> {
 /// Signs every account out of this device, like youtube.com's "Sign out".
 pub fn sign_out() {
     crate::incognito::set(false);
-    let mut s = state().lock();
-    *s = None;
-    persist(&s);
-    let mut saved = saved().lock();
-    saved.clear();
-    persist_saved(&saved);
+    {
+        let mut s = state().lock();
+        *s = None;
+        persist(&s);
+        let mut saved = saved().lock();
+        saved.clear();
+        persist_saved(&saved);
+    }
     crate::api::streams::clear_cache();
+    crate::store::on_account_changed();
 }
 
 /// Accounts signed in on this device besides the active one, so switching
@@ -181,20 +184,23 @@ fn make_active(mut next: Stored) {
     if next.history_key.is_none() {
         next.history_key = Some(rand::random());
     }
-    let mut active = state().lock();
-    let mut saved = saved().lock();
-    // signing the same account in again keeps its local history
-    if let Some(key) = saved.iter().chain(active.iter()).find(|s| same_account(s, &next)).and_then(|s| s.history_key) {
-        next.history_key = Some(key);
+    {
+        let mut active = state().lock();
+        let mut saved = saved().lock();
+        // signing the same account in again keeps its local history
+        if let Some(key) = saved.iter().chain(active.iter()).find(|s| same_account(s, &next)).and_then(|s| s.history_key) {
+            next.history_key = Some(key);
+        }
+        saved.retain(|s| !same_account(s, &next));
+        if let Some(prev) = active.take().filter(|p| !p.refresh_token.is_empty() && !same_account(p, &next)) {
+            saved.insert(0, prev);
+        }
+        *active = Some(next);
+        persist(&active);
+        persist_saved(&saved);
     }
-    saved.retain(|s| !same_account(s, &next));
-    if let Some(prev) = active.take().filter(|p| !p.refresh_token.is_empty() && !same_account(p, &next)) {
-        saved.insert(0, prev);
-    }
-    *active = Some(next);
-    persist(&active);
-    persist_saved(&saved);
     crate::api::streams::clear_cache();
+    crate::store::on_account_changed();
 }
 
 /// The other accounts signed in on this device, most recently used first.
@@ -782,12 +788,12 @@ fn account_key() -> Option<String> {
 }
 
 fn load_account_subscriptions() -> Option<AccountSubscriptions> {
-    crate::store::kv_get(ACCOUNT_SUBSCRIPTIONS).and_then(|s| serde_json::from_str(&s).ok())
+    crate::store::user_kv_get(ACCOUNT_SUBSCRIPTIONS).and_then(|s| serde_json::from_str(&s).ok())
 }
 
 fn save_account_subscriptions(record: &AccountSubscriptions) {
     if let Ok(s) = serde_json::to_string(record) {
-        crate::store::kv_set(ACCOUNT_SUBSCRIPTIONS, &s);
+        crate::store::user_kv_set(ACCOUNT_SUBSCRIPTIONS, &s);
     }
 }
 

@@ -804,7 +804,7 @@ fn sync_account_background(cx: &mut App) {
         let res = blocking(crate::api::auth::sync_subscriptions).await;
         let _ = cx.update(|cx| {
             if res.is_ok() {
-                store::kv_set("subs_synced_at", &crate::api::json::now().to_string());
+                store::user_kv_set("subs_synced_at", &crate::api::json::now().to_string());
                 if let Some(app) = cx.try_global::<AppHandle>().and_then(|h| h.0.upgrade()) {
                     app.update(cx, |a, cx| {
                         a.sidebar_cache = None;
@@ -1203,7 +1203,7 @@ mod watch_page_live {
     }
 
     fn history_count() -> i64 {
-        store::db().lock().query_row("SELECT COUNT(*) FROM history", [], |r| r.get(0)).unwrap_or(-1)
+        store::with_user_db(|c| c.query_row("SELECT COUNT(*) FROM history", [], |r| r.get(0)).unwrap_or(-1))
     }
 
     /// #503: confirming "Clear all watch history" (its action refreshes every page)
@@ -1926,19 +1926,19 @@ impl AppView {
             cx.spawn(async move |_, _| {
                 let _ = blocking(crate::api::auth::sync_search_history).await;
             }).detach();
-            let last = store::kv_get("subs_synced_at").and_then(|s| s.parse::<i64>().ok()).unwrap_or(0);
+            let last = store::user_kv_get("subs_synced_at").and_then(|s| s.parse::<i64>().ok()).unwrap_or(0);
             if store::subscriptions().is_empty() || crate::api::json::now() - last > 24 * 3600 {
                 cx.spawn(async move |this, cx| {
                     let res = blocking(crate::api::auth::sync_subscriptions).await;
                     if res.is_ok() {
-                        store::kv_set("subs_synced_at", &crate::api::json::now().to_string());
+                        store::user_kv_set("subs_synced_at", &crate::api::json::now().to_string());
                     }
                     let _ = this.update(cx, |_, cx| cx.notify());
                 })
                 .detach();
             }
         }
-        let pinned_routes: Vec<Route> = store::kv_get("pinned_tabs")
+        let pinned_routes: Vec<Route> = store::user_kv_get("pinned_tabs")
             .and_then(|s| serde_json::from_str(&s).ok())
             .unwrap_or_default();
         let mut tabs: Vec<Tab> = Vec::new();
@@ -3018,7 +3018,42 @@ impl AppView {
             .filter(|(_, t)| t.pinned)
             .map(|(i, t)| if i == self.active_tab { self.route.clone() } else { t.route.clone() })
             .collect();
-        store::kv_set("pinned_tabs", &serde_json::to_string(&pinned).unwrap_or_default());
+        store::user_kv_set("pinned_tabs", &serde_json::to_string(&pinned).unwrap_or_default());
+    }
+
+    fn reload_account_ui_state(&mut self, cx: &mut Context<Self>) {
+        crate::downloads::reload_history(cx);
+        self.history_suggestions.clear();
+        let pinned_routes: Vec<Route> = store::user_kv_get("pinned_tabs")
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default();
+        if self.tabs.is_empty() {
+            return;
+        }
+        let active_idx = self.active_tab.min(self.tabs.len() - 1);
+        let active_id = self.tabs[active_idx].id;
+        let keep_unpinned: Vec<Tab> = self
+            .tabs
+            .drain(..)
+            .enumerate()
+            .filter(|(i, t)| *i == active_idx || !t.pinned)
+            .map(|(i, mut t)| {
+                if i == active_idx {
+                    t.pinned = false;
+                    t.route = self.route.clone();
+                }
+                t
+            })
+            .collect();
+        let mut new_tabs: Vec<Tab> = Vec::new();
+        let limit = MAX_TABS.saturating_sub(keep_unpinned.len());
+        for r in pinned_routes.into_iter().take(limit) {
+            new_tabs.push(Tab::new(self.next_tab_id, r, true));
+            self.next_tab_id += 1;
+        }
+        new_tabs.extend(keep_unpinned);
+        self.active_tab = new_tabs.iter().position(|t| t.id == active_id).unwrap_or(0);
+        self.tabs = new_tabs;
     }
 
     fn toggle_pin_tab(&mut self, index: usize, cx: &mut Context<Self>) {
@@ -5409,8 +5444,18 @@ impl Render for AppView {
             self.page = build_page(&self.route, window, cx);
             window.set_window_title(&format!("{} - Stream Tube", self.route.title()));
         } else if std::mem::take(&mut self.reload_page) {
-            // account changed: feeds that depend on it are rebuilt (the watch page keeps playing)
-            if matches!(self.route, Route::Home | Route::Subscriptions | Route::Channels) {
+            // account changed: reload per-account UI state and feeds (the watch page keeps playing)
+            self.reload_account_ui_state(cx);
+            if matches!(
+                self.route,
+                Route::Home
+                    | Route::Subscriptions
+                    | Route::Channels
+                    | Route::History
+                    | Route::Library
+                    | Route::Downloads
+                    | Route::LocalPlaylist(_)
+            ) {
                 self.page = build_page(&self.route, window, cx);
             }
         }

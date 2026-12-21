@@ -475,20 +475,73 @@ pub(crate) fn history_recording_revision() -> Option<u64> {
     settings.history_enabled.then(|| HISTORY_RECORDING_REVISION.load(Ordering::Relaxed))
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+struct AccountFilters {
+    #[serde(default)]
+    hidden_videos: Vec<(String, String)>,
+    #[serde(default)]
+    blocked_channels: Vec<(String, String)>,
+    #[serde(default)]
+    blocked_keywords: Vec<String>,
+}
+
+impl AccountFilters {
+    fn from_settings(s: &Settings) -> Self {
+        Self {
+            hidden_videos: s.hidden_videos.clone(),
+            blocked_channels: s.blocked_channels.clone(),
+            blocked_keywords: s.blocked_keywords.clone(),
+        }
+    }
+}
+
 pub fn update_settings(f: impl FnOnce(&mut Settings)) {
     // one writer at a time, so two quick changes from different threads
     // can't both start from the same old copy and drop one of them
     static WRITE: Mutex<()> = Mutex::new(());
     let _w = WRITE.lock();
-    let mut s = (*settings_snapshot()).clone();
+    let prev = settings_snapshot();
+    let prev_filters = AccountFilters::from_settings(&prev);
+    let mut s = (*prev).clone();
     f(&mut s);
-    let _ = write_settings_file(&s);
-    let _ = save_setting_json("settings", &s);
+    let new_filters = AccountFilters::from_settings(&s);
+    if prev_filters != new_filters && !crate::incognito::active() {
+        if let Ok(json) = serde_json::to_string(&new_filters) {
+            user_kv_set("account_filters", &json);
+        }
+    }
+    let mut disk = s.clone();
+    disk.hidden_videos.clear();
+    disk.blocked_channels.clear();
+    disk.blocked_keywords.clear();
+    let _ = write_settings_file(&disk);
+    let _ = save_setting_json("settings", &disk);
     let mut current = settings_lock().write();
     if current.history_enabled != s.history_enabled {
         HISTORY_RECORDING_REVISION.fetch_add(1, Ordering::Relaxed);
     }
     *current = Arc::new(s);
+}
+
+/// Loads the active account's content filters (hidden videos, blocked channels,
+/// blocked keywords) into the in-memory settings snapshot without touching `settings.json`.
+pub fn sync_account_filters() {
+    let filters: AccountFilters = user_kv_get("account_filters")
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default();
+    let mut current = settings_lock().write();
+    let mut s = (**current).clone();
+    s.hidden_videos = filters.hidden_videos;
+    s.blocked_channels = filters.blocked_channels;
+    s.blocked_keywords = filters.blocked_keywords;
+    *current = Arc::new(s);
+}
+
+/// Refreshes per-account caches and filters after switching accounts, signing in/out,
+/// or toggling Incognito.
+pub fn on_account_changed() {
+    sync_account_filters();
+    bump_generation();
 }
 
 /// Whether mpv can use this proxy itself (it only speaks HTTP proxies).
@@ -866,9 +919,102 @@ pub(crate) fn db() -> &'static Mutex<Connection> {
     })
 }
 
+pub fn active_account_scope() -> String {
+    if crate::incognito::active() {
+        return "__incognito__".into();
+    }
+    if let Some(acc) = crate::api::auth::account() {
+        use sha2::{Digest, Sha256};
+        let key = crate::api::auth::account_lock_key(&acc);
+        let mut h = Sha256::new();
+        h.update(key.as_bytes());
+        let digest = h.finalize();
+        let mut hex = String::with_capacity(16);
+        for b in &digest[..8] {
+            use std::fmt::Write;
+            let _ = write!(&mut hex, "{b:02x}");
+        }
+        return format!("acc_{hex}");
+    }
+    "local".into()
+}
+
+fn open_user_db(scope: &str) -> Connection {
+    let conn = if scope == "__incognito__" {
+        Connection::open_in_memory().expect("open incognito memory db")
+    } else {
+        let conn = open_checked(&data_dir().join(format!("profile_{scope}.db")));
+        conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA busy_timeout=5000;")
+            .expect("configure profile db");
+        conn
+    };
+    conn.execute_batch(TABLES).expect("init profile db tables");
+    migrate_history_sync(&conn);
+    let n: i64 = conn
+        .query_row("SELECT COUNT(*) FROM playlists WHERE protected=1", [], |r| r.get(0))
+        .unwrap_or(0);
+    if n == 0 {
+        let now = crate::api::json::now();
+        let _ = conn.execute("INSERT INTO playlists(name, created_at, protected) VALUES ('Watch later', ?1, 1)", [now]);
+        let _ = conn.execute("INSERT INTO playlists(name, created_at, protected) VALUES ('Favorites', ?1, 1)", [now + 1]);
+    }
+    conn
+}
+
+fn user_db() -> &'static Mutex<(String, Connection)> {
+    static USER_DB: OnceLock<Mutex<(String, Connection)>> = OnceLock::new();
+    USER_DB.get_or_init(|| {
+        let scope = active_account_scope();
+        let conn = open_user_db(&scope);
+        Mutex::new((scope, conn))
+    })
+}
+
+pub(crate) fn with_user_db<R>(f: impl FnOnce(&Connection) -> R) -> R {
+    let scope = active_account_scope();
+    let mut guard = user_db().lock();
+    if guard.0 != scope {
+        guard.1 = open_user_db(&scope);
+        guard.0 = scope;
+    }
+    f(&guard.1)
+}
+
+pub(crate) fn with_user_db_mut<R>(f: impl FnOnce(&mut Connection) -> R) -> R {
+    let scope = active_account_scope();
+    let mut guard = user_db().lock();
+    if guard.0 != scope {
+        guard.1 = open_user_db(&scope);
+        guard.0 = scope;
+    }
+    f(&mut guard.1)
+}
+
+pub fn user_kv_get(key: &str) -> Option<String> {
+    with_user_db(|conn| {
+        let v: Option<String> = conn
+            .query_row("SELECT value FROM kv WHERE key=?1", [key], |r| r.get(0))
+            .optional()
+            .ok()
+            .flatten();
+        v.and_then(|s| serde_json::from_str(&s).ok())
+    })
+}
+
+pub fn user_kv_set(key: &str, v: &str) {
+    let Ok(encoded) = serde_json::to_string(&v) else { return };
+    let _ = with_user_db(|conn| {
+        conn.execute(
+            "INSERT INTO kv(key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            params![key, encoded],
+        )
+    });
+}
+
 pub fn init() {
     let _ = db();
     let _ = settings_snapshot();
+    sync_account_filters();
 }
 
 fn load_setting_json<T: for<'de> Deserialize<'de>>(key: &str) -> Option<T> {
@@ -919,39 +1065,44 @@ pub struct Subscription {
 }
 
 pub fn subscriptions() -> Vec<Subscription> {
-    let conn = db().lock();
-    let mut st = conn
-        .prepare("SELECT channel_id, name, avatar FROM subscriptions ORDER BY name COLLATE NOCASE")
-        .unwrap();
-    st.query_map([], |r| Ok(Subscription { channel_id: r.get(0)?, name: r.get(1)?, avatar: r.get(2)? }))
-        .unwrap()
-        .filter_map(Result::ok)
-        .collect()
+    with_user_db(|conn| {
+        let mut st = conn
+            .prepare("SELECT channel_id, name, avatar FROM subscriptions ORDER BY name COLLATE NOCASE")
+            .unwrap();
+        st.query_map([], |r| Ok(Subscription { channel_id: r.get(0)?, name: r.get(1)?, avatar: r.get(2)? }))
+            .unwrap()
+            .filter_map(Result::ok)
+            .collect()
+    })
 }
 
 pub fn is_subscribed(channel_id: &str) -> bool {
-    db().lock()
-        .query_row("SELECT 1 FROM subscriptions WHERE channel_id=?1", [channel_id], |_| Ok(()))
-        .optional()
-        .ok()
-        .flatten()
-        .is_some()
+    with_user_db(|conn| {
+        conn.query_row("SELECT 1 FROM subscriptions WHERE channel_id=?1", [channel_id], |_| Ok(()))
+            .optional()
+            .ok()
+            .flatten()
+            .is_some()
+    })
 }
 
 pub fn subscribe(channel_id: &str, name: &str, avatar: Option<&str>) {
-    let _ = db().lock().execute(
-        "INSERT INTO subscriptions(channel_id, name, avatar, added_at) VALUES (?1, ?2, ?3, ?4)
-         ON CONFLICT(channel_id) DO UPDATE SET name=excluded.name, avatar=COALESCE(excluded.avatar, avatar)",
-        params![channel_id, name, avatar, crate::api::json::now()],
-    );
+    let _ = with_user_db(|conn| {
+        conn.execute(
+            "INSERT INTO subscriptions(channel_id, name, avatar, added_at) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(channel_id) DO UPDATE SET name=excluded.name, avatar=COALESCE(excluded.avatar, avatar)",
+            params![channel_id, name, avatar, crate::api::json::now()],
+        )
+    });
     bump_generation();
 }
 
 pub fn unsubscribe(channel_id: &str) {
-    let conn = db().lock();
-    let _ = conn.execute("DELETE FROM subscriptions WHERE channel_id=?1", [channel_id]);
-    let _ = conn.execute("DELETE FROM profile_channels WHERE channel_id=?1", [channel_id]);
-    let _ = conn.execute("DELETE FROM feed_cache WHERE channel_id=?1", [channel_id]);
+    with_user_db(|conn| {
+        let _ = conn.execute("DELETE FROM subscriptions WHERE channel_id=?1", [channel_id]);
+        let _ = conn.execute("DELETE FROM profile_channels WHERE channel_id=?1", [channel_id]);
+        let _ = conn.execute("DELETE FROM feed_cache WHERE channel_id=?1", [channel_id]);
+    });
     bump_generation();
 }
 
@@ -964,62 +1115,69 @@ pub struct Profile {
 }
 
 pub fn profiles() -> Vec<Profile> {
-    let conn = db().lock();
-    let mut st = conn.prepare("SELECT id, name, color FROM profiles ORDER BY id").unwrap();
-    let mut ps: Vec<Profile> = st
-        .query_map([], |r| Ok(Profile { id: r.get(0)?, name: r.get(1)?, color: r.get::<_, i64>(2)? as u32, channels: vec![] }))
-        .unwrap()
-        .filter_map(Result::ok)
-        .collect();
-    for p in ps.iter_mut() {
-        let mut st = conn.prepare("SELECT channel_id FROM profile_channels WHERE profile_id=?1").unwrap();
-        p.channels = st.query_map([p.id], |r| r.get(0)).unwrap().filter_map(Result::ok).collect();
-    }
-    ps
+    with_user_db(|conn| {
+        let mut st = conn.prepare("SELECT id, name, color FROM profiles ORDER BY id").unwrap();
+        let mut ps: Vec<Profile> = st
+            .query_map([], |r| Ok(Profile { id: r.get(0)?, name: r.get(1)?, color: r.get::<_, i64>(2)? as u32, channels: vec![] }))
+            .unwrap()
+            .filter_map(Result::ok)
+            .collect();
+        for p in ps.iter_mut() {
+            let mut st = conn.prepare("SELECT channel_id FROM profile_channels WHERE profile_id=?1").unwrap();
+            p.channels = st.query_map([p.id], |r| r.get(0)).unwrap().filter_map(Result::ok).collect();
+        }
+        ps
+    })
 }
 
 pub fn create_profile(name: &str, color: u32) -> i64 {
-    let conn = db().lock();
-    let _ = conn.execute("INSERT INTO profiles(name, color) VALUES (?1, ?2)", params![name, color as i64]);
-    conn.last_insert_rowid()
+    with_user_db(|conn| {
+        let _ = conn.execute("INSERT INTO profiles(name, color) VALUES (?1, ?2)", params![name, color as i64]);
+        conn.last_insert_rowid()
+    })
 }
 
 pub fn delete_profile(id: i64) {
-    let conn = db().lock();
-    let _ = conn.execute("DELETE FROM profiles WHERE id=?1", [id]);
-    let _ = conn.execute("DELETE FROM profile_channels WHERE profile_id=?1", [id]);
+    with_user_db(|conn| {
+        let _ = conn.execute("DELETE FROM profiles WHERE id=?1", [id]);
+        let _ = conn.execute("DELETE FROM profile_channels WHERE profile_id=?1", [id]);
+    });
 }
 
 pub fn set_profile_channel(profile_id: i64, channel_id: &str, member: bool) {
-    let conn = db().lock();
-    let _ = if member {
-        conn.execute("INSERT OR IGNORE INTO profile_channels VALUES (?1, ?2)", params![profile_id, channel_id])
-    } else {
-        conn.execute("DELETE FROM profile_channels WHERE profile_id=?1 AND channel_id=?2", params![profile_id, channel_id])
-    };
+    with_user_db(|conn| {
+        let _ = if member {
+            conn.execute("INSERT OR IGNORE INTO profile_channels VALUES (?1, ?2)", params![profile_id, channel_id])
+        } else {
+            conn.execute("DELETE FROM profile_channels WHERE profile_id=?1 AND channel_id=?2", params![profile_id, channel_id])
+        };
+    });
 }
 
 // ───────────────────────── feed cache ─────────────────────────
 
 pub fn feed_cache_get(channel_id: &str) -> Option<(Vec<VideoItem>, i64)> {
-    let conn = db().lock();
-    conn.query_row(
-        "SELECT json, fetched_at FROM feed_cache WHERE channel_id=?1",
-        [channel_id],
-        |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)),
-    )
-    .optional()
-    .ok()
-    .flatten()
-    .and_then(|(j, t)| serde_json::from_str(&j).ok().map(|v| (v, t)))
+    with_user_db(|conn| {
+        conn.query_row(
+            "SELECT json, fetched_at FROM feed_cache WHERE channel_id=?1",
+            [channel_id],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)),
+        )
+        .optional()
+        .ok()
+        .flatten()
+        .and_then(|(j, t)| serde_json::from_str(&j).ok().map(|v| (v, t)))
+    })
 }
 
 pub fn feed_cache_put(channel_id: &str, videos: &[VideoItem]) {
     if let Ok(j) = serde_json::to_string(videos) {
-        let _ = db().lock().execute(
-            "INSERT INTO feed_cache VALUES (?1, ?2, ?3) ON CONFLICT(channel_id) DO UPDATE SET json=excluded.json, fetched_at=excluded.fetched_at",
-            params![channel_id, j, crate::api::json::now()],
-        );
+        let _ = with_user_db(|conn| {
+            conn.execute(
+                "INSERT INTO feed_cache VALUES (?1, ?2, ?3) ON CONFLICT(channel_id) DO UPDATE SET json=excluded.json, fetched_at=excluded.fetched_at",
+                params![channel_id, j, crate::api::json::now()],
+            )
+        });
     }
 }
 
@@ -1039,16 +1197,17 @@ pub fn history_add(v: &VideoItem) {
     }
     let result = (|| -> Result<()> {
         let j = serde_json::to_string(v)?;
-        let mut conn = db().lock();
-        let tx = conn.transaction()?;
-        tx.execute(
-            "INSERT INTO history(video_id, json, watched_at) VALUES (?1, ?2, ?3)
-             ON CONFLICT(video_id) DO UPDATE SET json=excluded.json, watched_at=excluded.watched_at",
-            params![v.id, j, crate::api::json::now()],
-        )?;
-        tx.execute("UPDATE history_sync SET removed=0 WHERE video_id=?1 AND removed<>0", [&v.id])?;
-        tx.commit()?;
-        Ok(())
+        with_user_db_mut(|conn| -> Result<()> {
+            let tx = conn.transaction()?;
+            tx.execute(
+                "INSERT INTO history(video_id, json, watched_at) VALUES (?1, ?2, ?3)
+                 ON CONFLICT(video_id) DO UPDATE SET json=excluded.json, watched_at=excluded.watched_at",
+                params![v.id, j, crate::api::json::now()],
+            )?;
+            tx.execute("UPDATE history_sync SET removed=0 WHERE video_id=?1 AND removed<>0", [&v.id])?;
+            tx.commit()?;
+            Ok(())
+        })
     })();
     if let Err(error) = result {
         eprintln!("streamtube: could not save watch history: {error}");
@@ -1063,13 +1222,14 @@ pub fn history_fill_details(v: &VideoItem) {
         return;
     }
     let Ok(j) = serde_json::to_string(v) else { return };
-    let conn = db().lock();
-    if let Err(error) = conn.execute(
-        "UPDATE history SET json=?2 WHERE video_id=?1 AND json_extract(json, '$.title') = ''",
-        params![v.id, j],
-    ) {
-        eprintln!("streamtube: could not update watch history: {error}");
-    }
+    with_user_db(|conn| {
+        if let Err(error) = conn.execute(
+            "UPDATE history SET json=?2 WHERE video_id=?1 AND json_extract(json, '$.title') = ''",
+            params![v.id, j],
+        ) {
+            eprintln!("streamtube: could not update watch history: {error}");
+        }
+    });
 }
 
 fn migrate_history_sync(conn: &Connection) {
@@ -1107,7 +1267,7 @@ pub fn history_progress(video_id: &str, progress: f64, duration: f64) {
     if crate::incognito::active() || !settings_snapshot().history_enabled || !progress.is_finite() || progress < 0.0 || !duration.is_finite() || duration < 0.0 {
         return;
     }
-    let result = write_local_progress(&mut db().lock(), video_id, progress, duration, chrono::Utc::now().timestamp_millis());
+    let result = with_user_db_mut(|conn| write_local_progress(conn, video_id, progress, duration, chrono::Utc::now().timestamp_millis()));
     if let Err(error) = result {
         eprintln!("streamtube: could not save playback position: {error}");
     }
@@ -1143,36 +1303,38 @@ pub fn history_progress_queued(video_id: &str, progress: f64, duration: f64, wai
 }
 
 pub fn history_list(query: &str, limit: usize) -> Vec<HistoryEntry> {
-    let conn = db().lock();
-    let mut st = conn
-        .prepare("SELECT json, watched_at, progress, duration FROM history ORDER BY watched_at DESC")
-        .unwrap();
-    let q = query.to_lowercase();
-    st.query_map([], |r| {
-        Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, f64>(2)?, r.get::<_, f64>(3)?))
+    with_user_db(|conn| {
+        let mut st = conn
+            .prepare("SELECT json, watched_at, progress, duration FROM history ORDER BY watched_at DESC")
+            .unwrap();
+        let q = query.to_lowercase();
+        st.query_map([], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, f64>(2)?, r.get::<_, f64>(3)?))
+        })
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter_map(|(j, t, p, d)| {
+            let mut v: VideoItem = serde_json::from_str(&j).ok()?;
+            // entries saved before names were kept on one line
+            crate::api::json::one_line(&mut v.title);
+            crate::api::json::one_line(&mut v.channel_name);
+            Some(HistoryEntry { video: v, watched_at: t, progress: p, duration: d })
+        })
+        .filter(|h| q.is_empty() || h.video.title.to_lowercase().contains(&q) || h.video.channel_name.to_lowercase().contains(&q))
+        .take(limit)
+        .collect()
     })
-    .unwrap()
-    .filter_map(Result::ok)
-    .filter_map(|(j, t, p, d)| {
-        let mut v: VideoItem = serde_json::from_str(&j).ok()?;
-        // entries saved before names were kept on one line
-        crate::api::json::one_line(&mut v.title);
-        crate::api::json::one_line(&mut v.channel_name);
-        Some(HistoryEntry { video: v, watched_at: t, progress: p, duration: d })
-    })
-    .filter(|h| q.is_empty() || h.video.title.to_lowercase().contains(&q) || h.video.channel_name.to_lowercase().contains(&q))
-    .take(limit)
-    .collect()
 }
 
 /// video_id -> (progress, duration)
 pub fn progress_map() -> HashMap<String, (f64, f64)> {
-    let conn = db().lock();
-    let mut st = conn.prepare("SELECT video_id, progress, duration FROM history").unwrap();
-    st.query_map([], |r| Ok((r.get::<_, String>(0)?, (r.get::<_, f64>(1)?, r.get::<_, f64>(2)?))))
-        .unwrap()
-        .filter_map(Result::ok)
-        .collect()
+    with_user_db(|conn| {
+        let mut st = conn.prepare("SELECT video_id, progress, duration FROM history").unwrap();
+        st.query_map([], |r| Ok((r.get::<_, String>(0)?, (r.get::<_, f64>(1)?, r.get::<_, f64>(2)?))))
+            .unwrap()
+            .filter_map(Result::ok)
+            .collect()
+    })
 }
 
 /// A video counts as watched once 90% of its length has played. A video with
@@ -1184,19 +1346,22 @@ pub fn is_watched(progress: f64, duration: f64) -> bool {
 /// IDs of watched videos, for "Remove watched" in the queue. Reading the
 /// history table can take a moment, so callers do this off the UI thread.
 pub fn watched_ids() -> HashSet<String> {
-    let conn = db().lock();
-    let mut st = conn
-        .prepare("SELECT video_id FROM history WHERE duration > 0 AND progress >= duration * 0.9")
-        .unwrap();
-    st.query_map([], |r| r.get::<_, String>(0)).unwrap().filter_map(Result::ok).collect()
+    with_user_db(|conn| {
+        let mut st = conn
+            .prepare("SELECT video_id FROM history WHERE duration > 0 AND progress >= duration * 0.9")
+            .unwrap();
+        st.query_map([], |r| r.get::<_, String>(0)).unwrap().filter_map(Result::ok).collect()
+    })
 }
 
 pub fn playback_position(video_id: &str) -> Option<(f64, f64)> {
-    db().lock().query_row(
-        "SELECT progress, duration FROM history WHERE video_id=?1",
-        [video_id],
-        |row| Ok((row.get(0)?, row.get(1)?)),
-    ).ok()
+    with_user_db(|conn| {
+        conn.query_row(
+            "SELECT progress, duration FROM history WHERE video_id=?1",
+            [video_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        ).ok()
+    })
 }
 
 pub fn resume_position(video_id: &str) -> Option<f64> {
@@ -1218,7 +1383,7 @@ pub fn history_merge_remote(
     if history_recording_revision() != Some(recording_revision) {
         return Ok(());
     }
-    merge_remote_history(&mut db().lock(), &account.to_string(), entries, protected_video, requested_at, offset)
+    with_user_db_mut(|conn| merge_remote_history(conn, &account.to_string(), entries, protected_video, requested_at, offset))
 }
 
 fn merge_remote_history(
@@ -1348,21 +1513,21 @@ pub fn history_remove(video_id: &str) {
 }
 
 pub(crate) fn try_history_remove(video_id: &str) -> Result<()> {
-    let mut conn = db().lock();
-    let tx = conn.transaction()?;
-    tx.execute(
-        "INSERT INTO history_sync(video_id, local_updated_at, removed, local_min, local_max) VALUES (?1, ?2, 1, NULL, NULL)
-         ON CONFLICT(video_id) DO UPDATE SET removed=1, local_updated_at=excluded.local_updated_at, local_min=NULL, local_max=NULL",
-        params![video_id, chrono::Utc::now().timestamp_millis()],
-    )?;
-    tx.execute("DELETE FROM history WHERE video_id=?1", [video_id])?;
-    tx.commit()?;
-    Ok(())
+    with_user_db_mut(|conn| {
+        let tx = conn.transaction()?;
+        tx.execute(
+            "INSERT INTO history_sync(video_id, local_updated_at, removed, local_min, local_max) VALUES (?1, ?2, 1, NULL, NULL)
+             ON CONFLICT(video_id) DO UPDATE SET removed=1, local_updated_at=excluded.local_updated_at, local_min=NULL, local_max=NULL",
+            params![video_id, chrono::Utc::now().timestamp_millis()],
+        )?;
+        tx.execute("DELETE FROM history WHERE video_id=?1", [video_id])?;
+        tx.commit()?;
+        Ok(())
+    })
 }
 
 pub fn history_clear() {
-    let result = (|| -> Result<()> {
-        let mut conn = db().lock();
+    let result = with_user_db_mut(|conn| -> Result<()> {
         let tx = conn.transaction()?;
         tx.execute(
             "INSERT INTO history_sync(video_id, local_updated_at, removed, local_min, local_max)
@@ -1373,7 +1538,7 @@ pub fn history_clear() {
         tx.execute("DELETE FROM history", [])?;
         tx.commit()?;
         Ok(())
-    })();
+    });
     if let Err(error) = result {
         eprintln!("streamtube: could not clear watch history: {error}");
     }
@@ -1577,21 +1742,24 @@ pub fn search_history_add(q: &str) {
     if crate::incognito::active() || !settings_snapshot().search_history_enabled || q.trim().is_empty() {
         return;
     }
-    let _ = db().lock().execute(
-        "INSERT INTO search_history VALUES (?1, ?2) ON CONFLICT(query) DO UPDATE SET at=excluded.at",
-        params![q.trim(), crate::api::json::now()],
-    );
+    let _ = with_user_db(|conn| {
+        conn.execute(
+            "INSERT INTO search_history VALUES (?1, ?2) ON CONFLICT(query) DO UPDATE SET at=excluded.at",
+            params![q.trim(), crate::api::json::now()],
+        )
+    });
 }
 
 pub fn search_history(prefix: &str, limit: usize) -> Vec<String> {
-    let conn = db().lock();
-    let mut st = conn
-        .prepare("SELECT query FROM search_history WHERE query LIKE ?1 ORDER BY at DESC LIMIT ?2")
-        .unwrap();
-    st.query_map(params![format!("{}%", prefix.replace('%', "")), limit as i64], |r| r.get(0))
-        .unwrap()
-        .filter_map(Result::ok)
-        .collect()
+    with_user_db(|conn| {
+        let mut st = conn
+            .prepare("SELECT query FROM search_history WHERE query LIKE ?1 ORDER BY at DESC LIMIT ?2")
+            .unwrap();
+        st.query_map(params![format!("{}%", prefix.replace('%', "")), limit as i64], |r| r.get(0))
+            .unwrap()
+            .filter_map(Result::ok)
+            .collect()
+    })
 }
 
 /// Adds searches made on other devices without moving existing entries;
@@ -1600,15 +1768,17 @@ pub fn search_history_merge_remote(q: &str, at: i64) -> bool {
     if crate::incognito::active() || !settings_snapshot().search_history_enabled || q.trim().is_empty() {
         return false;
     }
-    db().lock().execute("INSERT OR IGNORE INTO search_history VALUES (?1, ?2)", params![q.trim(), at]).map(|n| n > 0).unwrap_or(false)
+    with_user_db(|conn| {
+        conn.execute("INSERT OR IGNORE INTO search_history VALUES (?1, ?2)", params![q.trim(), at]).map(|n| n > 0).unwrap_or(false)
+    })
 }
 
 pub fn search_history_remove(q: &str) {
-    let _ = db().lock().execute("DELETE FROM search_history WHERE query=?1", [q]);
+    let _ = with_user_db(|conn| conn.execute("DELETE FROM search_history WHERE query=?1", [q]));
 }
 
 pub fn search_history_clear() {
-    let _ = db().lock().execute("DELETE FROM search_history", []);
+    let _ = with_user_db(|conn| conn.execute("DELETE FROM search_history", []));
 }
 
 // ───────────────────────── local playlists ─────────────────────────
@@ -1623,87 +1793,94 @@ pub struct LocalPlaylist {
 }
 
 pub fn playlists() -> Vec<LocalPlaylist> {
-    let conn = db().lock();
-    let mut st = conn
-        .prepare(
-            "SELECT p.id, p.name, p.protected, (SELECT COUNT(*) FROM playlist_items i WHERE i.playlist_id=p.id),
-                    (SELECT json FROM playlist_items i WHERE i.playlist_id=p.id ORDER BY position LIMIT 1)
-             FROM playlists p ORDER BY p.protected DESC, p.created_at",
-        )
-        .unwrap();
-    st.query_map([], |r| {
-        let j: Option<String> = r.get(4)?;
-        Ok(LocalPlaylist {
-            id: r.get(0)?,
-            name: r.get(1)?,
-            protected: r.get::<_, i64>(2)? != 0,
-            count: r.get::<_, i64>(3)? as usize,
-            thumbnail: j.and_then(|j| serde_json::from_str::<VideoItem>(&j).ok()).map(|v| v.thumbnail),
+    with_user_db(|conn| {
+        let mut st = conn
+            .prepare(
+                "SELECT p.id, p.name, p.protected, (SELECT COUNT(*) FROM playlist_items i WHERE i.playlist_id=p.id),
+                        (SELECT json FROM playlist_items i WHERE i.playlist_id=p.id ORDER BY position LIMIT 1)
+                 FROM playlists p ORDER BY p.protected DESC, p.created_at",
+            )
+            .unwrap();
+        st.query_map([], |r| {
+            let j: Option<String> = r.get(4)?;
+            Ok(LocalPlaylist {
+                id: r.get(0)?,
+                name: r.get(1)?,
+                protected: r.get::<_, i64>(2)? != 0,
+                count: r.get::<_, i64>(3)? as usize,
+                thumbnail: j.and_then(|j| serde_json::from_str::<VideoItem>(&j).ok()).map(|v| v.thumbnail),
+            })
         })
+        .unwrap()
+        .filter_map(Result::ok)
+        .collect()
     })
-    .unwrap()
-    .filter_map(Result::ok)
-    .collect()
 }
 
 pub fn playlist_create(name: &str) -> i64 {
-    let conn = db().lock();
-    let _ = conn.execute(
-        "INSERT INTO playlists(name, created_at) VALUES (?1, ?2)",
-        params![name, crate::api::json::now()],
-    );
-    let id = conn.last_insert_rowid();
+    let id = with_user_db(|conn| {
+        let _ = conn.execute(
+            "INSERT INTO playlists(name, created_at) VALUES (?1, ?2)",
+            params![name, crate::api::json::now()],
+        );
+        conn.last_insert_rowid()
+    });
     bump_generation();
     id
 }
 
 pub fn playlist_rename(id: i64, name: &str) {
-    let _ = db().lock().execute("UPDATE playlists SET name=?2 WHERE id=?1", params![id, name]);
+    let _ = with_user_db(|conn| conn.execute("UPDATE playlists SET name=?2 WHERE id=?1", params![id, name]));
     bump_generation();
 }
 
 pub fn playlist_delete(id: i64) {
-    let conn = db().lock();
-    let _ = conn.execute("DELETE FROM playlists WHERE id=?1 AND protected=0", [id]);
-    let _ = conn.execute("DELETE FROM playlist_items WHERE playlist_id=?1", [id]);
+    with_user_db(|conn| {
+        let _ = conn.execute("DELETE FROM playlists WHERE id=?1 AND protected=0", [id]);
+        let _ = conn.execute("DELETE FROM playlist_items WHERE playlist_id=?1", [id]);
+    });
     bump_generation();
 }
 
 pub fn playlist_items(id: i64) -> Vec<VideoItem> {
-    let conn = db().lock();
-    let mut st = conn
-        .prepare("SELECT json FROM playlist_items WHERE playlist_id=?1 ORDER BY position")
-        .unwrap();
-    st.query_map([id], |r| r.get::<_, String>(0))
-        .unwrap()
-        .filter_map(Result::ok)
-        .filter_map(|j| serde_json::from_str(&j).ok())
-        .collect()
+    with_user_db(|conn| {
+        let mut st = conn
+            .prepare("SELECT json FROM playlist_items WHERE playlist_id=?1 ORDER BY position")
+            .unwrap();
+        st.query_map([id], |r| r.get::<_, String>(0))
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter_map(|j| serde_json::from_str(&j).ok())
+            .collect()
+    })
 }
 
 pub fn playlist_add(id: i64, v: &VideoItem) {
-    let conn = db().lock();
-    let pos: i64 = conn
-        .query_row("SELECT COALESCE(MAX(position), -1) + 1 FROM playlist_items WHERE playlist_id=?1", [id], |r| r.get(0))
-        .unwrap_or(0);
-    if let Ok(j) = serde_json::to_string(v) {
-        let _ = conn.execute(
-            "INSERT OR IGNORE INTO playlist_items VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![id, v.id, j, crate::api::json::now(), pos],
-        );
-    }
+    with_user_db(|conn| {
+        let pos: i64 = conn
+            .query_row("SELECT COALESCE(MAX(position), -1) + 1 FROM playlist_items WHERE playlist_id=?1", [id], |r| r.get(0))
+            .unwrap_or(0);
+        if let Ok(j) = serde_json::to_string(v) {
+            let _ = conn.execute(
+                "INSERT OR IGNORE INTO playlist_items VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![id, v.id, j, crate::api::json::now(), pos],
+            );
+        }
+    });
 }
 
 pub fn playlist_remove(id: i64, video_id: &str) {
-    let _ = db().lock().execute(
-        "DELETE FROM playlist_items WHERE playlist_id=?1 AND video_id=?2",
-        params![id, video_id],
-    );
+    let _ = with_user_db(|conn| {
+        conn.execute(
+            "DELETE FROM playlist_items WHERE playlist_id=?1 AND video_id=?2",
+            params![id, video_id],
+        )
+    });
 }
 
 pub fn playlist_contains(id: i64, video_id: &str) -> bool {
-    db().lock()
-        .query_row(
+    with_user_db(|conn| {
+        conn.query_row(
             "SELECT 1 FROM playlist_items WHERE playlist_id=?1 AND video_id=?2",
             params![id, video_id],
             |_| Ok(()),
@@ -1712,6 +1889,7 @@ pub fn playlist_contains(id: i64, video_id: &str) -> bool {
         .ok()
         .flatten()
         .is_some()
+    })
 }
 
 /// Moves an item up (-1) or down (+1).
@@ -1724,44 +1902,48 @@ pub fn playlist_move(id: i64, video_id: &str, delta: i64) {
     }
     let mut ids: Vec<String> = items.iter().map(|v| v.id.clone()).collect();
     ids.swap(idx, target as usize);
-    let conn = db().lock();
-    for (i, vid) in ids.iter().enumerate() {
-        let _ = conn.execute(
-            "UPDATE playlist_items SET position=?3 WHERE playlist_id=?1 AND video_id=?2",
-            params![id, vid, i as i64],
-        );
-    }
+    with_user_db(|conn| {
+        for (i, vid) in ids.iter().enumerate() {
+            let _ = conn.execute(
+                "UPDATE playlist_items SET position=?3 WHERE playlist_id=?1 AND video_id=?2",
+                params![id, vid, i as i64],
+            );
+        }
+    });
 }
 
 pub fn saved_playlists() -> Vec<crate::api::types::PlaylistItem> {
-    let conn = db().lock();
-    let mut st = conn.prepare("SELECT json FROM saved_playlists ORDER BY added_at DESC").unwrap();
-    st.query_map([], |r| r.get::<_, String>(0))
-        .unwrap()
-        .filter_map(Result::ok)
-        .filter_map(|j| serde_json::from_str(&j).ok())
-        .collect()
+    with_user_db(|conn| {
+        let mut st = conn.prepare("SELECT json FROM saved_playlists ORDER BY added_at DESC").unwrap();
+        st.query_map([], |r| r.get::<_, String>(0))
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter_map(|j| serde_json::from_str(&j).ok())
+            .collect()
+    })
 }
 
 pub fn save_playlist(p: &crate::api::types::PlaylistItem, save: bool) {
-    let conn = db().lock();
-    let _ = if save {
-        conn.execute(
-            "INSERT OR REPLACE INTO saved_playlists VALUES (?1, ?2, ?3)",
-            params![p.id, serde_json::to_string(p).unwrap_or_default(), crate::api::json::now()],
-        )
-    } else {
-        conn.execute("DELETE FROM saved_playlists WHERE playlist_id=?1", [&p.id])
-    };
+    with_user_db(|conn| {
+        let _ = if save {
+            conn.execute(
+                "INSERT OR REPLACE INTO saved_playlists VALUES (?1, ?2, ?3)",
+                params![p.id, serde_json::to_string(p).unwrap_or_default(), crate::api::json::now()],
+            )
+        } else {
+            conn.execute("DELETE FROM saved_playlists WHERE playlist_id=?1", [&p.id])
+        };
+    });
 }
 
 pub fn is_playlist_saved(id: &str) -> bool {
-    db().lock()
-        .query_row("SELECT 1 FROM saved_playlists WHERE playlist_id=?1", [id], |_| Ok(()))
-        .optional()
-        .ok()
-        .flatten()
-        .is_some()
+    with_user_db(|conn| {
+        conn.query_row("SELECT 1 FROM saved_playlists WHERE playlist_id=?1", [id], |_| Ok(()))
+            .optional()
+            .ok()
+            .flatten()
+            .is_some()
+    })
 }
 
 // ───────────────────────── per-channel speed ─────────────────────────
@@ -1770,21 +1952,24 @@ pub fn channel_speed(channel_id: &str) -> Option<f64> {
     if crate::incognito::active() {
         return None;
     }
-    db().lock()
-        .query_row("SELECT speed FROM channel_speed WHERE channel_id=?1", [channel_id], |r| r.get(0))
-        .optional()
-        .ok()
-        .flatten()
+    with_user_db(|conn| {
+        conn.query_row("SELECT speed FROM channel_speed WHERE channel_id=?1", [channel_id], |r| r.get(0))
+            .optional()
+            .ok()
+            .flatten()
+    })
 }
 
 pub fn set_channel_speed(channel_id: &str, speed: f64) {
     if crate::incognito::active() {
         return;
     }
-    let _ = db().lock().execute(
-        "INSERT INTO channel_speed VALUES (?1, ?2) ON CONFLICT(channel_id) DO UPDATE SET speed=excluded.speed",
-        params![channel_id, speed],
-    );
+    let _ = with_user_db(|conn| {
+        conn.execute(
+            "INSERT INTO channel_speed VALUES (?1, ?2) ON CONFLICT(channel_id) DO UPDATE SET speed=excluded.speed",
+            params![channel_id, speed],
+        )
+    });
 }
 
 pub fn speed_reset_available(channel_id: &str) -> bool {
@@ -1792,7 +1977,7 @@ pub fn speed_reset_available(channel_id: &str) -> bool {
 }
 
 pub fn clear_channel_speed(channel_id: &str) {
-    let _ = db().lock().execute("DELETE FROM channel_speed WHERE channel_id=?1", [channel_id]);
+    let _ = with_user_db(|conn| conn.execute("DELETE FROM channel_speed WHERE channel_id=?1", [channel_id]));
 }
 
 // ───────────────────────── content filter ─────────────────────────
@@ -1839,14 +2024,14 @@ pub fn rating(video_id: &str) -> i8 {
     if crate::incognito::active() {
         return 0;
     }
-    kv_get(&format!("rating:{video_id}")).and_then(|s| s.parse().ok()).unwrap_or(0)
+    user_kv_get(&format!("rating:{video_id}")).and_then(|s| s.parse().ok()).unwrap_or(0)
 }
 
 pub fn set_rating(video_id: &str, r: i8) {
     if crate::incognito::active() {
         return;
     }
-    kv_set(&format!("rating:{video_id}"), &r.to_string());
+    user_kv_set(&format!("rating:{video_id}"), &r.to_string());
 }
 
 #[cfg(test)]
