@@ -529,6 +529,9 @@ pub fn sync_account_filters() {
     let filters: AccountFilters = user_kv_get("account_filters")
         .and_then(|s| serde_json::from_str(&s).ok())
         .unwrap_or_default();
+    if AccountFilters::from_settings(&settings_snapshot()) == filters {
+        return;
+    }
     let mut current = settings_lock().write();
     let mut s = (**current).clone();
     s.hidden_videos = filters.hidden_videos;
@@ -540,6 +543,8 @@ pub fn sync_account_filters() {
 /// Refreshes per-account caches and filters after switching accounts, signing in/out,
 /// or toggling Incognito.
 pub fn on_account_changed() {
+    let next = compute_account_scope();
+    *ACTIVE_SCOPE.get_or_init(|| RwLock::new(next.clone())).write() = next;
     sync_account_filters();
     bump_generation();
 }
@@ -919,7 +924,9 @@ pub(crate) fn db() -> &'static Mutex<Connection> {
     })
 }
 
-pub fn active_account_scope() -> String {
+static ACTIVE_SCOPE: OnceLock<RwLock<String>> = OnceLock::new();
+
+fn compute_account_scope() -> String {
     if crate::incognito::active() {
         return "__incognito__".into();
     }
@@ -937,6 +944,16 @@ pub fn active_account_scope() -> String {
         return format!("acc_{hex}");
     }
     "local".into()
+}
+
+pub fn active_account_scope() -> String {
+    if crate::incognito::active() {
+        return "__incognito__".into();
+    }
+    ACTIVE_SCOPE
+        .get_or_init(|| RwLock::new(compute_account_scope()))
+        .read()
+        .clone()
 }
 
 fn open_user_db(scope: &str) -> Connection {
@@ -1014,6 +1031,7 @@ pub fn user_kv_set(key: &str, v: &str) {
 pub fn init() {
     let _ = db();
     let _ = settings_snapshot();
+    let _ = ACTIVE_SCOPE.get_or_init(|| RwLock::new(compute_account_scope()));
     sync_account_filters();
 }
 

@@ -1922,7 +1922,7 @@ impl AppView {
         };
         // keep the local subscription list (sidebar, local feed) in step with the
         // account: immediately when it's empty, otherwise once a day
-        if crate::api::auth::signed_in() {
+        if !show_picker && crate::api::auth::signed_in() {
             cx.spawn(async move |_, _| {
                 let _ = blocking(crate::api::auth::sync_search_history).await;
             }).detach();
