@@ -166,9 +166,6 @@ pub struct Player {
     /// Tracks whether any overlay controls/annotations/prompts are currently visible
     /// so idle time-pos ticks can avoid redundant GPUI redraws in native GPU mode.
     controls_visible: std::cell::Cell<bool>,
-    /// True while a Short is playing its initial 480p fast-start segment before upgrading to 720p.
-    short_fast_start: bool,
-    short_upgrade_task: Option<Task<()>>,
 }
 
 impl EventEmitter<PlayerEvent> for Player {}
@@ -384,8 +381,6 @@ impl Player {
             audio_track: None,
             show_stats: false,
             controls_visible: std::cell::Cell::new(false),
-            short_fast_start: false,
-            short_upgrade_task: None,
         }
         .with_cx(cx)
     }
@@ -560,11 +555,9 @@ impl Player {
             ("input-vo-keyboard".into(), "no".into()),
             ("osc".into(), "no".into()),
             ("cache".into(), "yes".into()),
-            ("cache-pause".into(), "yes".into()),
             ("cache-pause-initial".into(), "no".into()),
             ("cache-pause-wait".into(), "1.5".into()),
-            ("demuxer-donate-buffer".into(), "yes".into()),
-            ("demuxer-readahead-secs".into(), "180".into()),
+            ("demuxer-readahead-secs".into(), "90".into()),
             ("network-timeout".into(), "20".into()),
             ("user-agent".into(), ua.into()),
             ("volume".into(), vol),
@@ -1435,10 +1428,9 @@ impl Player {
         self.autoplay_next = None;
         self.playback_timing = std::env::var_os("STREAMTUBE_PLAYBACK_TIMING").map(|_| ("open", Instant::now()));
         self.keyboard_feedback = None;
-        self.short_upgrade_task = None;
-        self.short_fast_start = false;
         super::proxy::clear_opening();
         if !video.is_short {
+            super::shorts_preload::clear();
             self.loop_video = store::settings_snapshot().loop_video;
         }
         self.preloaded_until = 0.0;
@@ -1592,12 +1584,6 @@ impl Player {
                             .or_else(|| s.last_speed.filter(|_| s.remember_speed))
                             .unwrap_or(s.default_speed);
                         p.speed = speed;
-                        if p.video.as_ref().is_some_and(|v| v.is_short) && resume.unwrap_or(0.0) <= 0.1 {
-                            let short_target_q = if p.quality == 0 { 720 } else { p.quality.min(720) };
-                            p.short_fast_start = short_target_q > 480;
-                        } else {
-                            p.short_fast_start = false;
-                        }
                         p.load_current(resume, false, cx);
                     }
                     Err(e) => {
@@ -1734,16 +1720,7 @@ impl Player {
         // filter chain before a new file starts; it costs no lookahead.
         mpv.set("af", &audio_filter(&s.eq_preset, s.normalize_volume, info.loudness_db));
         let is_short = self.video.as_ref().is_some_and(|v| v.is_short) && !info.is_live;
-        let short_target_q = if self.quality == 0 { 720 } else { self.quality.min(720) };
-        let effective_quality = if is_short {
-            if self.short_fast_start {
-                480.min(short_target_q)
-            } else {
-                short_target_q
-            }
-        } else {
-            self.quality
-        };
+        let effective_quality = if is_short { 720 } else { self.quality };
         let selection = streams::playback_stream(
             &info,
             effective_quality,
@@ -1816,8 +1793,7 @@ impl Player {
             opts.push("cache-secs=30".into());
         } else {
             mpv.set("demuxer-lavf-o", "");
-            opts.push("cache-secs=180".into());
-            opts.push("demuxer-readahead-secs=180".into());
+            opts.push("cache-secs=90".into());
         }
         if let Some(t) = start.filter(|t| *t > 0.0) {
             opts.push(format!("start={t}"));
@@ -1841,33 +1817,6 @@ impl Player {
             self.error = Some(e.to_string());
         } else {
             self.preloaded_until = opening;
-            if is_short && self.short_fast_start && !self.recovering_picture && short_target_q > 480 {
-                let serial = self.load_serial;
-                let short_id = self.video.as_ref().map(|v| v.id.clone());
-                self.short_upgrade_task = Some(cx.spawn(async move |this, cx| {
-                    cx.background_executor().timer(std::time::Duration::from_millis(2500)).await;
-                    let _ = this.update(cx, |p, cx| {
-                        let same = p.load_serial == serial && p.video.as_ref().map(|v| &v.id) == short_id.as_ref();
-                        if !same
-                            || !p.short_fast_start
-                            || p.paused
-                            || p.loading
-                            || p.buffering
-                            || !p.playback_ready
-                            || p.error.is_some()
-                            || p.time < 1.5
-                            || p.duration <= 6.0
-                        {
-                            return;
-                        }
-                        p.short_fast_start = false;
-                        p.short_upgrade_task = None;
-                        p.load_current(Some(p.time), false, cx);
-                    });
-                }));
-            } else {
-                self.short_upgrade_task = None;
-            }
         }
         cx.notify();
     }
@@ -2103,8 +2052,6 @@ impl Player {
             store::update_settings(|s| s.default_quality = q);
         }
         self.quality = q;
-        self.short_upgrade_task = None;
-        self.short_fast_start = false;
         self.sb_prefetched.clear();
         let t = self.time;
         self.load_current(Some(t), true, cx);
@@ -2729,8 +2676,6 @@ impl Player {
     pub fn stop(&mut self, cx: &mut Context<Self>) {
         self.playback_timing = None;
         self.keyboard_feedback = None;
-        self.short_upgrade_task = None;
-        self.short_fast_start = false;
         super::proxy::clear_opening();
         self.preloaded_until = 0.0;
         self.has_first_frame = false;
@@ -2792,12 +2737,7 @@ impl Player {
         let s = store::settings_snapshot();
         if let Some(info) = self.streams.clone() {
             let is_short = video.is_short && !info.is_live;
-            let effective_quality = if is_short {
-                let target = if self.quality == 0 { 720 } else { self.quality.min(720) };
-                if self.short_fast_start { 480.min(target) } else { target }
-            } else {
-                self.quality
-            };
+            let effective_quality = if is_short { 720 } else { self.quality };
             if let Some(streams::PlaybackStream::Hls(url)) = streams::playback_stream(
                 &info,
                 effective_quality,

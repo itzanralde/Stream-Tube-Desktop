@@ -137,13 +137,13 @@ fn ensure_worker(state: &'static Mutex<Preloads>) {
     });
 }
 
-/// Preloads the first few Shorts from the Home feed at 480p so opening Shorts
+/// Preloads the first few Shorts from the Home feed at 720p so opening Shorts
 /// starts fast even when `shorts_preload` is set to 0 in settings.
 pub fn preload_initial(shorts: &[VideoItem]) {
     let ids: Vec<String> = shorts
         .iter()
         .filter(|v| v.is_short)
-        .take(4)
+        .take(3)
         .map(|v| v.id.clone())
         .collect();
     if ids.is_empty() {
@@ -156,12 +156,12 @@ pub fn preload_initial(shorts: &[VideoItem]) {
         if !s.startup_pinned && !s.upcoming.is_empty() {
             return;
         }
-        if s.startup_pinned && s.upcoming == ids && s.quality == 480 && s.audio_only == audio_only {
+        if s.startup_pinned && s.upcoming == ids && s.quality == 720 && s.audio_only == audio_only {
             return;
         }
-        if (s.quality, s.audio_only) != (480, audio_only) {
+        if (s.quality, s.audio_only) != (720, audio_only) {
             s.videos.clear();
-            s.quality = 480;
+            s.quality = 720;
             s.audio_only = audio_only;
         }
         s.startup_pinned = true;
@@ -173,13 +173,13 @@ pub fn preload_initial(shorts: &[VideoItem]) {
     ensure_worker(state);
 }
 
-pub fn update(feed: &[VideoItem], quality: u32, audio_only: bool, ready: bool) {
+pub fn update(feed: &[VideoItem], _quality: u32, audio_only: bool, ready: bool) {
     let ahead = crate::store::settings_snapshot().shorts_preload.max(3).min(MAX_AHEAD) as usize;
     if ahead == 0 || feed.is_empty() {
         clear();
         return;
     }
-    let quality = if quality == 0 { 480 } else { quality.min(480) };
+    let quality = 720;
     let current = &feed[0].id;
     let next = &feed[1..feed.len().min(1 + ahead)];
     let state = STATE.get_or_init(Default::default);
