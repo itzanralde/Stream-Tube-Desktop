@@ -535,7 +535,7 @@ fn serve_playlist(conn: &mut TcpStream, p: &Proxy, url: &str, max_height: u32, a
         text = super::shorts_preload::cached(url)
             .and_then(|media| std::str::from_utf8(&media.bytes).ok().map(Arc::from));
     }
-    for attempt in 0..3u64 {
+    for attempt in 0..2u64 {
         if text.is_some() {
             break;
         }
@@ -657,7 +657,7 @@ Connection: close
                     eprintln!("[proxy] segment read error after {sent} bytes: {e}");
                 }
                 resumes += 1;
-                if resumes > 5 {
+                if resumes > 3 {
                     return Err(e);
                 }
                 let Some(r) = open_pass(url, Some((start + sent, end))) else { return Err(e) };
@@ -693,7 +693,7 @@ Connection: close
 
 /// Requests `url` (optionally a byte range), retrying a few times on errors.
 fn open_pass(url: &str, range: Option<(u64, Option<u64>)>) -> Option<ureq::http::Response<ureq::Body>> {
-    for attempt in 0..3u64 {
+    for attempt in 0..2u64 {
         if attempt > 0 {
             std::thread::sleep(std::time::Duration::from_millis(200));
         }
@@ -725,11 +725,11 @@ pub(crate) fn agent(url: &str) -> ureq::Agent {
     AGENT.get_with(&settings, family, |builder| {
         builder
             .http_status_as_error(false)
-            .timeout_connect(Some(std::time::Duration::from_secs(5)))
-            .timeout_recv_response(Some(std::time::Duration::from_secs(12)))
+            .timeout_connect(Some(std::time::Duration::from_secs(4)))
+            .timeout_recv_response(Some(std::time::Duration::from_secs(6)))
             // Idle/read timeout, not a total-body budget: a slow but healthy
             // segment can take minutes as long as bytes keep arriving.
-            .timeout_per_read(Some(std::time::Duration::from_secs(15)))
+            .timeout_per_read(Some(std::time::Duration::from_secs(8)))
     })
 }
 
@@ -917,7 +917,7 @@ fn serve(mut conn: TcpStream) -> std::io::Result<()> {
                 _ if status == Some(403) && added.elapsed() < FRESH_URL_WAIT => {
                     std::thread::sleep(std::time::Duration::from_millis(200));
                 }
-                _ if attempt < 3 => {
+                _ if attempt < 2 => {
                     attempt += 1;
                     std::thread::sleep(std::time::Duration::from_millis(300 * attempt));
                 }
@@ -927,7 +927,7 @@ fn serve(mut conn: TcpStream) -> std::io::Result<()> {
         if pos <= chunk_end {
             // upstream ended early; retry from where we are (but don't spin forever)
             stalls += 1;
-            if stalls > 10 {
+            if stalls > 5 {
                 return Ok(());
             }
         }
@@ -1299,7 +1299,7 @@ fn fetch_text(url: &str) -> Option<Arc<str>> {
 }
 
 fn fetch_bytes(url: &str) -> Option<Body> {
-    for attempt in 0..3u64 {
+    for attempt in 0..2u64 {
         if attempt > 0 {
             std::thread::sleep(std::time::Duration::from_millis(300 * attempt));
         }

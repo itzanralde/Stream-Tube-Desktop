@@ -154,7 +154,7 @@ pub struct Player {
     live_rejoins: u32,
     streams_fetched_at: Option<Instant>,
     paused_since: Option<Instant>,
-    stale_recovery_tried: bool,
+    stale_recovery_count: u8,
     frame_progress: Option<FrameProgress>,
     hold_picture: Option<u64>,
     playback_timing: Option<(&'static str, Instant)>,
@@ -372,7 +372,7 @@ impl Player {
             live_rejoins: 0,
             streams_fetched_at: None,
             paused_since: None,
-            stale_recovery_tried: false,
+            stale_recovery_count: 0,
             frame_progress: None,
             hold_picture: None,
             playback_timing: None,
@@ -838,7 +838,7 @@ impl Player {
             }
             MpvEvent::PlaybackRestart => {
                 self.frame_progress = None;
-                self.stale_recovery_tried = false;
+                self.stale_recovery_count = 0;
                 if self.native_gpu_active {
                     if let Some(m) = &self.mpv {
                         m.refresh_swapchain();
@@ -860,7 +860,7 @@ impl Player {
                     if self.video.is_some() {
                         if self.loading && !self.fallback_tried {
                             self.fallback_to_ytdlp(cx);
-                        } else if !self.loading && !self.stale_recovery_tried && self.time > 0.5 {
+                        } else if !self.loading && self.stale_recovery_count < 3 && self.time > 0.5 {
                             self.recover_stale_streams(cx);
                         } else {
                             self.loading = false;
@@ -915,7 +915,7 @@ impl Player {
                         if b {
                             self.frame_progress = None;
                             self.set_playback_ready(false, cx);
-                            if !self.loading && !self.stale_recovery_tried {
+                            if !self.loading && self.stale_recovery_count < 3 {
                                 if self.streams_expired() {
                                     self.recover_stale_streams(cx);
                                 } else {
@@ -1449,7 +1449,7 @@ impl Player {
         self.live_rejoins = 0;
         self.streams_fetched_at = None;
         self.paused_since = None;
-        self.stale_recovery_tried = false;
+        self.stale_recovery_count = 0;
         self.recovering_picture = false;
         self.frame_progress = None;
         let serial = self.load_serial;
@@ -1817,6 +1817,7 @@ impl Player {
             self.error = Some(e.to_string());
         } else {
             self.preloaded_until = opening;
+            self.schedule_loading_watchdog(cx);
         }
         cx.notify();
     }
@@ -2485,7 +2486,7 @@ impl Player {
         let serial = self.load_serial;
         let at_time = self.time;
         let long_pause = self.paused_since.is_some_and(|t| t.elapsed() >= Duration::from_secs(10 * 60));
-        let delay = if long_pause { Duration::from_secs(6) } else { Duration::from_secs(14) };
+        let delay = if long_pause { Duration::from_secs(5) } else { Duration::from_secs(8) };
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(delay).await;
             let _ = this.update(cx, |p, cx| {
@@ -2493,10 +2494,29 @@ impl Player {
                     && p.buffering
                     && !p.paused
                     && !p.loading
-                    && !p.stale_recovery_tried
+                    && p.stale_recovery_count < 3
                     && (p.time - at_time).abs() < 0.25
                 {
                     p.recover_stale_streams(cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Recovers streams that hang right at startup (`loading == true`) before
+    /// `paused-for-cache` ever fires.
+    fn schedule_loading_watchdog(&self, cx: &mut Context<Self>) {
+        let serial = self.load_serial;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_secs(15)).await;
+            let _ = this.update(cx, |p, cx| {
+                if p.load_serial == serial && p.loading && !p.paused && p.error.is_none() {
+                    if p.stale_recovery_count < 3 {
+                        p.recover_stale_streams(cx);
+                    } else if !p.fallback_tried {
+                        p.fallback_to_ytdlp(cx);
+                    }
                 }
             });
         })
@@ -2507,7 +2527,9 @@ impl Player {
     /// stalls after a long pause or an expired googlevideo URL (#448).
     fn recover_stale_streams(&mut self, cx: &mut Context<Self>) {
         let Some(id) = self.video.as_ref().map(|v| v.id.clone()) else { return };
-        self.stale_recovery_tried = true;
+        self.stale_recovery_count = self.stale_recovery_count.saturating_add(1);
+        super::proxy::clear_opening();
+        let was_paused = self.paused;
         let is_live = self.streams.as_ref().is_some_and(|s| s.is_live);
         let resume = if is_live {
             (self.duration > 0.0 && self.duration - self.time > 20.0).then_some(self.time)
@@ -2529,7 +2551,7 @@ impl Player {
                     Ok(info) => {
                         p.streams = Some(Arc::new(info));
                         p.streams_fetched_at = Some(Instant::now());
-                        p.load_current(resume, false, cx);
+                        p.load_current(resume, was_paused, cx);
                     }
                     Err(e) => {
                         p.loading = false;
@@ -2763,9 +2785,12 @@ impl Player {
             .map(|(_, b)| b)
             .fold(self.cache_time, f64::max);
         let ahead = (buffered_end - self.time).max(0.0);
-        if ahead < 5.0 && !self.loading {
-            let t = self.time;
-            self.load_current(Some(t), true, cx);
+        if self.loading || self.buffering || ahead < 5.0 {
+            super::proxy::clear_opening();
+            self.stale_recovery_count = 0;
+            self.recover_stale_streams(cx);
+            toast(cx, translate("Переподключение потока…"));
+            return;
         }
         toast(cx, translate("Подгрузка буфера…"));
     }
